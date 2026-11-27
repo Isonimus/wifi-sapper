@@ -170,6 +170,42 @@ void test_pmkid_solicit_absent_key_loads_disarmed(void) {
     TEST_ASSERT_FALSE(out.pmkidSolicit);
 }
 
+void test_qosnull_stim_arm_roundtrips_and_defaults_off(void) {
+    // A default record is un-armed and stays so across a round-trip — QoS-Null stimulation (which spoofs a
+    // client's MAC) is never a side effect of provisioning credentials, like the other two arms (ADR-0132).
+    ProvisioningRecord disarmed = makeRecord("net-a", "passAAAAAAAA", "keyAAAAAAAA");
+    TEST_ASSERT_FALSE(disarmed.qosNullStim);
+    TEST_ASSERT_TRUE(persistProvisioning(disarmed));
+    ProvisioningRecord out = {};
+    TEST_ASSERT_TRUE(loadProvisioning(out));
+    TEST_ASSERT_FALSE(out.qosNullStim);
+
+    // Explicitly armed: the flag persists and loads back armed, independent of the other two arms (off).
+    ProvisioningRecord armed = makeRecord("net-b", "passBBBBBBBB", "keyBBBBBBBB");
+    armed.qosNullStim = true;
+    TEST_ASSERT_TRUE(persistProvisioning(armed));
+    ProvisioningRecord out2 = {};
+    TEST_ASSERT_TRUE(loadProvisioning(out2));
+    TEST_ASSERT_TRUE(out2.qosNullStim);
+    TEST_ASSERT_FALSE(out2.deauthEnabled);
+    TEST_ASSERT_FALSE(out2.pmkidSolicit);
+}
+
+void test_qosnull_stim_absent_key_loads_disarmed(void) {
+    // A device provisioned before the QoS-Null arm existed: a valid triad in NVS but no qosnull_arm key.
+    // loadProvisioning must read the missing key as false — an upgrade never silently arms stimulation.
+    Preferences prefs;
+    TEST_ASSERT_TRUE(prefs.begin("sapper", /*readOnly=*/false));
+    prefs.putString("wifi_ssid", "legacy-net");
+    prefs.putString("wifi_pass", "legacypass1");
+    prefs.putString("wpasec_key", "legacykey01");
+    prefs.end();
+
+    ProvisioningRecord out = {};
+    TEST_ASSERT_TRUE(loadProvisioning(out));
+    TEST_ASSERT_FALSE(out.qosNullStim);
+}
+
 // --- slice-0036: the per-type push selector round-trips, with migration defaults (ADR-0035) ---------
 
 void test_notify_selector_roundtrips(void) {
@@ -307,6 +343,8 @@ int main(int, char**) {
     RUN_TEST(test_deauth_absent_key_loads_disarmed);
     RUN_TEST(test_pmkid_solicit_arm_roundtrips_and_defaults_off);
     RUN_TEST(test_pmkid_solicit_absent_key_loads_disarmed);
+    RUN_TEST(test_qosnull_stim_arm_roundtrips_and_defaults_off);
+    RUN_TEST(test_qosnull_stim_absent_key_loads_disarmed);
     RUN_TEST(test_notify_selector_roundtrips);
     RUN_TEST(test_notify_absent_keys_load_with_migration_defaults);
     RUN_TEST(test_maintenance_pass_roundtrips);

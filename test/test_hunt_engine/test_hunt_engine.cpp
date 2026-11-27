@@ -19,6 +19,7 @@
 #include "net/deauth.h"
 #include "net/hunt_engine.h"
 #include "net/pmkid_solicit.h"  // kSolicitAuthFrameLen, defaultSolicitStaMac: assert the solicit frames.
+#include "net/qos_null.h"  // kQosNullFrameLen: assert the QoS-Null stimulation frames (ADR-0132).
 #include "net/submitted_lookup.h"
 
 #include "../support/fake_radio_sniffer.h"
@@ -68,6 +69,8 @@ static HuntConfig testConfig() {
     c.deauthIntervalMs = 10;  // short cadence so a burst-then-gap is visible within a capture window.
     c.solicitIntervalMs = 20;    // short solicit cadence so a second burst is reachable within a window.
     c.solicitInterFrameMs = 5;   // short auth->assoc gap so the two-phase burst is visible across ticks.
+    c.qosNullIntervalMs = 15;    // short QoS-Null cadence so a burst-then-gap is visible within a window.
+    c.qosNullBurstFrames = 4;    // small even burst so the per-burst frame count is easy to assert.
     return c;
 }
 
@@ -1307,6 +1310,7 @@ void test_transmitter_present_but_unarmed_transmits_nothing(void) {
     TEST_ASSERT_EQUAL_UINT32(0, tx.count());
     TEST_ASSERT_EQUAL_UINT32(0, engine.deauthTxOk());
     TEST_ASSERT_EQUAL_UINT32(0, engine.solicitTxOk());
+    TEST_ASSERT_EQUAL_UINT32(0, engine.qosNullTxOk());
 }
 
 void test_solicit_rejected_frames_count_as_fail(void) {
@@ -1394,6 +1398,106 @@ void test_pmf_required_target_still_solicited_the_degraded_route(void) {
     TEST_ASSERT_EQUAL_UINT32(0, engine.deauthTxOk());          // but never deauthed.
 }
 
+// --- QoS-Null quiet-client stimulation (slice-0133; ADR-0132) --------------------------------------
+
+// Drive an armed engine to capturing kApA, with an observed client (a data frame heard this sweep) so the
+// QoS-Null stimulator has a MAC to spoof. Returns with phase == Capturing, no Capturing tick yet.
+static void driveToCapturingWithClient(HuntEngine& engine, FakeRadioSniffer& sniffer) {
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(buildBeacon(kApA, "Alpha", 1));
+    sniffer.deliver(buildDataFrame(kApA, kClient, /*fromAp=*/false));  // a station exchanges data with kApA.
+    engine.tick(30);  // discovery ends -> quiesce toward capture.
+    engine.tick(35);  // settle elapsed -> capture kApA; the QoS-Null cadence is armed at t=35.
+    TEST_ASSERT_EQUAL(static_cast<int>(HuntEngine::Phase::Capturing), static_cast<int>(engine.phase()));
+}
+
+void test_qosnull_armed_engine_stimulates_the_observed_client(void) {
+    // Armed and with an observed client, one Capturing tick fires a burst of qosNullBurstFrames (4) QoS-Null
+    // frames spoofing the client MAC, with the PWR_MGT bit alternating. Fail-before: no QoS-Null injector.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig(), &tx);
+    engine.setQosNullArmed(true);
+
+    driveToCapturingWithClient(engine, sniffer);
+    engine.tick(36);  // first Capturing tick: QoS-Null cadence due -> one 4-frame burst.
+
+    TEST_ASSERT_EQUAL_UINT32(4, engine.qosNullTxOk());  // qosNullBurstFrames frames, all accepted.
+    TEST_ASSERT_EQUAL_UINT32(0, engine.qosNullTxFail());
+    TEST_ASSERT_EQUAL_UINT32(4, tx.count());
+
+    // Each frame is a client-to-AP QoS Null-Data: RA=BSSID, TA=the spoofed client, A3=BSSID.
+    const std::vector<uint8_t>& f0 = tx.frames[0];
+    TEST_ASSERT_EQUAL_UINT32(kQosNullFrameLen, f0.size());
+    TEST_ASSERT_EQUAL_UINT8(0xC8, f0[0]);                     // FC0: QoS Null-Data.
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApA, &f0[4], 6);           // Addr1 (RA) = BSSID.
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kClient, &f0[10], 6);       // Addr2 (TA) = spoofed observed client.
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApA, &f0[16], 6);          // Addr3 (DA) = BSSID.
+    // PWR_MGT alternates 1 (buffer) then 0 (flush) across the burst, so an even burst ends flushing.
+    TEST_ASSERT_EQUAL_UINT8(0x11, tx.frames[0][1]);  // ToDS | PWR_MGT.
+    TEST_ASSERT_EQUAL_UINT8(0x01, tx.frames[1][1]);  // ToDS only.
+    TEST_ASSERT_EQUAL_UINT8(0x11, tx.frames[2][1]);
+    TEST_ASSERT_EQUAL_UINT8(0x01, tx.frames[3][1]);
+}
+
+void test_qosnull_is_a_no_op_on_a_clientless_target(void) {
+    // Mechanism (3) needs a real associated client to impersonate (ADR-0132): a beacon-only target has no
+    // observed client, so the QoS-Null injector emits nothing even though it is armed with a transmitter.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig(), &tx);
+    engine.setQosNullArmed(true);
+
+    driveToCapturing(engine, sniffer);  // beacon only, no client data frame.
+    engine.tick(36);
+    engine.tick(51);  // past another cadence boundary — still nothing.
+    TEST_ASSERT_EQUAL_UINT32(0, engine.qosNullTxOk());
+    TEST_ASSERT_EQUAL_UINT32(0, engine.qosNullTxFail());
+    TEST_ASSERT_EQUAL_UINT32(0, tx.count());
+}
+
+void test_qosnull_still_fires_on_a_pmf_required_target_while_deauth_is_suppressed(void) {
+    // QoS-Null is a data frame 802.11w does not protect (ADR-0132), so unlike deauth it is NOT suppressed on
+    // a PMF-Required target: with both armed, the PMF-Required AP is QoS-Null'd (its value) but not deauthed.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig(), &tx);
+    engine.setDeauthArmed(true);    // armed, but PMF-Required suppresses it,
+    engine.setQosNullArmed(true);   // while the PMF-exempt QoS-Null still runs.
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(withRsnPmf(buildBeacon(kApA, "Modern", 1), RsnPmf::Required));
+    sniffer.deliver(buildDataFrame(kApA, kClient, /*fromAp=*/false));  // an observed client on the PMF AP.
+    engine.tick(30);
+    engine.tick(35);  // capture kApA (PMF-Required).
+    engine.tick(36);  // QoS-Null burst fires; deauth suppressed.
+    TEST_ASSERT_GREATER_THAN_UINT32(0, engine.qosNullTxOk());  // stimulated despite PMF,
+    TEST_ASSERT_EQUAL_UINT32(0, engine.deauthTxOk());          // but never deauthed.
+}
+
+void test_qosnull_rejected_frames_count_as_fail(void) {
+    // A refused QoS-Null frame lands in qosNullTxFail, never silently vanishes or counts as success (§3).
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    tx.nextResult = false;  // the radio refuses every frame.
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig(), &tx);
+    engine.setQosNullArmed(true);
+
+    driveToCapturingWithClient(engine, sniffer);
+    engine.tick(36);  // one burst attempted -> all refused.
+    TEST_ASSERT_EQUAL_UINT32(4, tx.count());
+    TEST_ASSERT_EQUAL_UINT32(0, engine.qosNullTxOk());
+    TEST_ASSERT_EQUAL_UINT32(4, engine.qosNullTxFail());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_discovers_then_captures_then_advances);
@@ -1443,5 +1547,9 @@ int main(int, char**) {
     RUN_TEST(test_deauth_suppressed_on_pmf_required_target_but_still_captured);
     RUN_TEST(test_deauth_still_fires_on_a_non_pmf_required_target);
     RUN_TEST(test_pmf_required_target_still_solicited_the_degraded_route);
+    RUN_TEST(test_qosnull_armed_engine_stimulates_the_observed_client);
+    RUN_TEST(test_qosnull_is_a_no_op_on_a_clientless_target);
+    RUN_TEST(test_qosnull_still_fires_on_a_pmf_required_target_while_deauth_is_suppressed);
+    RUN_TEST(test_qosnull_rejected_frames_count_as_fail);
     return UNITY_END();
 }

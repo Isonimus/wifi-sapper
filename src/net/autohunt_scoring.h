@@ -25,21 +25,25 @@ struct TargetScoreInputs {
     bool pmfRequired;         ///< The RSN IE mandates Protected Management Frames (MFPR) (ADR-0126).
     bool deauthArmed;         ///< The deauth lever is armed this hunt (ADR-0029).
     bool solicitArmed;        ///< The clientless-PMKID solicit lever is armed this hunt (ADR-0110).
+    bool qosNullArmed;        ///< The QoS-Null quiet-client stimulation lever is armed this hunt (ADR-0132).
     uint8_t priorFailures;    ///< Consecutive empty capture windows for this BSSID (0 == fresh).
 };
 
 /// Offset that lifts the raw RSSI (roughly -100..-30 dBm) into a positive base: a -40 dBm AP starts at
 /// 60, a -90 dBm at 10 (ADR-0130). Matches the sibling's normalisation (adversary:ADR-0161).
 constexpr int16_t kRssiBaseOffset = 100;
-/// Added when a client was observed AND deauth is armed: an associated station is what a deauth burst
-/// needs to force a reassociation and draw a four-way, so the term weights deauth productivity only. A
-/// boost, never a penalty, and inert when deauth is off, so the clientless-solicit path is never starved
-/// (ADR-0128's binding constraint; ADR-0130).
+/// Added when a client was observed AND a client-dependent lever (deauth OR QoS-Null) is armed: an
+/// associated station is what a deauth burst needs to force a reassociation, and the station QoS-Null
+/// mechanism (3) impersonates to flush buffered frames (ADR-0132), so the term weights the productivity
+/// of either lever. A boost, never a penalty, and inert when neither is armed, so a zero-client AP is
+/// never penalised and the clientless-solicit path is never starved (ADR-0128's binding constraint;
+/// ADR-0130 #54 clause (c), broadened by ADR-0132).
 constexpr int16_t kClientPresenceBoost = 15;
-/// Subtracted when the AP is PMF-Required AND deauth is the only armed lever (deauth on, solicit off):
-/// an unprotected deauth is dropped by 802.11w, so such a target is unproductive and should not win a
-/// round over an equal-signal non-PMF AP (ADR-0126/-0130). Withheld when solicit is armed (the PMKID
-/// solicit is PMF-exempt). A demote, not a skip.
+/// Subtracted when the AP is PMF-Required AND deauth is the only PMF-productive lever armed (deauth on,
+/// solicit AND QoS-Null off): an unprotected deauth is dropped by 802.11w, so such a target is
+/// unproductive and should not win a round over an equal-signal non-PMF AP (ADR-0126/-0130). Withheld
+/// when solicit or QoS-Null is armed, since both reach a PMF-Required AP (the PMKID solicit is PMF-exempt,
+/// ADR-0110; a QoS-Null is a data frame 802.11w does not protect, ADR-0132). A demote, not a skip.
 constexpr int16_t kPmfDeauthOnlyDemote = 20;
 /// Subtracted per prior consecutive empty window, floored at kMaxFailureDemote: a repeatedly-empty AP is
 /// deprioritised within the cycle without being suppressed (the engine's cooldown gate does the actual

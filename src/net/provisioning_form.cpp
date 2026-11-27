@@ -108,6 +108,12 @@ size_t buildSetupForm(const SetupFormModel& model, char* out, size_t outSize) {
         "<p><label><input name='pmkid' type='checkbox'%s> Enable PMKID solicitation (arm)</label><br>"
         "<small>Only on networks you are authorized to test. Solicits a PMKID from PMK-caching APs with "
         "no client present. Off by default.</small></p>"
+        // The third active-TX arm (ADR-0132): QoS-Null quiet-client stimulation, independent of the other
+        // two. Armed only by an explicit check since it spoofs an observed client's MAC. WIDS-visible, not
+        // stealth. Off by default.
+        "<p><label><input name='qosnull' type='checkbox'%s> Enable QoS-Null stimulation (arm)</label><br>"
+        "<small>Only on networks you are authorized to test. Nudges an observed client (incl. on "
+        "PMF-protected APs) to force a handshake; visible to intrusion-detection. Off by default.</small></p>"
         "<p>Maintenance dashboard passphrase (min 8 chars)<br>"
         "<input name='maintpass' type='password' maxlength='63' placeholder='%s'><br>"
         "<small>Protects the results dashboard shown when you press BOOT during the boot splash. Blank "
@@ -124,7 +130,7 @@ size_t buildSetupForm(const SetupFormModel& model, char* out, size_t outSize) {
         kPortalThemeCss, kPortalWordmarkSvg, ssidField, passField, wifiHelp,
         keyField, pwncrackPlaceholder, webhookPlaceholder, checkedAttr(model.notifyCracked), checkedAttr(model.notifyCaptured),
         checkedAttr(model.notifySyncError), checkedAttr(model.deauthArmed),
-        checkedAttr(model.pmkidSolicit), maintPlaceholder,
+        checkedAttr(model.pmkidSolicit), checkedAttr(model.qosNullStim), maintPlaceholder,
         static_cast<unsigned>(model.screenDimAfterSec), static_cast<unsigned>(model.screenOffAfterSec));
 
     // snprintf returns what it *would* have written: >= outSize means it truncated. Serve nothing
@@ -225,6 +231,7 @@ FormParseError parseSetupFormSubmission(const FormArgReader& args, ProvisioningR
     // box is a deliberate disarm — deauth, the PMKID-solicit arm (ADR-0110 #5d), and the three selectors.
     submitted.deauthEnabled = isCheckboxOn(args.value("deauth"));
     submitted.pmkidSolicit = isCheckboxOn(args.value("pmkid"));
+    submitted.qosNullStim = isCheckboxOn(args.value("qosnull"));
     submitted.notifyCaptured = isCheckboxOn(args.value("nCaptured"));
     submitted.notifyCracked = isCheckboxOn(args.value("nCracked"));
     submitted.notifySyncError = isCheckboxOn(args.value("nSyncErr"));

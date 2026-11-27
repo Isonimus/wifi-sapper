@@ -21,6 +21,7 @@ static TargetScoreInputs base(int8_t rssi) {
     in.pmfRequired = false;
     in.deauthArmed = false;
     in.solicitArmed = false;
+    in.qosNullArmed = false;
     in.priorFailures = 0;
     return in;
 }
@@ -99,6 +100,31 @@ void test_pmf_demote_only_when_deauth_is_the_sole_lever(void) {
     TEST_ASSERT_EQUAL_INT16(50, scoreTarget(solicitOnly));
 }
 
+void test_client_boost_applies_with_qosnull_armed_and_deauth_off(void) {
+    // QoS-Null mechanism (3) impersonates an observed client (ADR-0132), so like deauth it profits from
+    // one: the boost fires when QoS-Null is armed even with deauth off (the ADR-0130 #54(c) broadening).
+    TargetScoreInputs in = base(-50);
+    in.clientsObserved = true;
+    in.qosNullArmed = true;  // deauth stays off.
+    TEST_ASSERT_EQUAL_INT16(50 + kClientPresenceBoost, scoreTarget(in));
+
+    // Still never a penalty: QoS-Null armed but no client observed scores on signal alone.
+    TargetScoreInputs noClient = base(-50);
+    noClient.qosNullArmed = true;
+    TEST_ASSERT_EQUAL_INT16(50, scoreTarget(noClient));
+}
+
+void test_pmf_demote_withheld_when_qosnull_armed(void) {
+    // A QoS-Null is a data frame 802.11w does not drop (ADR-0132), so a QoS-Null-armed hunt reaches a
+    // PMF-Required AP: the deauth-only demote is withheld the moment QoS-Null is armed, exactly as for
+    // solicit. Here deauth is also armed (so the demote would otherwise fire) to prove QoS-Null lifts it.
+    TargetScoreInputs in = base(-50);
+    in.pmfRequired = true;
+    in.deauthArmed = true;
+    in.qosNullArmed = true;  // solicit stays off.
+    TEST_ASSERT_EQUAL_INT16(50, scoreTarget(in));
+}
+
 void test_prior_failure_demote_accumulates_then_floors(void) {
     // Each consecutive empty window deprioritises the AP within the cycle, floored so a long streak cannot
     // drive it arbitrarily low (the engine cooldown, not the score, suppresses it outright).
@@ -127,6 +153,8 @@ int main(int, char**) {
     RUN_TEST(test_client_presence_boost_applies_only_with_deauth_armed);
     RUN_TEST(test_client_boost_withheld_when_only_solicit_is_armed);
     RUN_TEST(test_pmf_demote_only_when_deauth_is_the_sole_lever);
+    RUN_TEST(test_client_boost_applies_with_qosnull_armed_and_deauth_off);
+    RUN_TEST(test_pmf_demote_withheld_when_qosnull_armed);
     RUN_TEST(test_prior_failure_demote_accumulates_then_floors);
     RUN_TEST(test_terms_combine_additively);
     return UNITY_END();

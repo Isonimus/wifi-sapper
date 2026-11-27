@@ -103,6 +103,15 @@ public:
     /// observed, but zero is weak evidence (a client whose data frame was not sniffed during the dwell
     /// still counts zero), so a consumer must not starve the clientless-solicit path on a zero count.
     size_t clientCount(size_t i) const { return clients_[i].count.load(std::memory_order_acquire); }
+    /// The first distinct station observed exchanging data with the @p i-th AP (ADR-0128), as a 6-byte
+    /// MAC, or nullptr if none was seen. The QoS-Null stimulator (ADR-0132) spoofs it: mechanism (3) needs
+    /// a real associated client, so a clientless AP returns nullptr and the stimulator no-ops. Same
+    /// single-producer/single-consumer discipline as clientCount — the acquire-load of `count` publishes a
+    /// fully-written macs[0] — so it is read app-task-side at retarget, never on the onFrame driver path
+    /// (§4 #10). @p i must be < count().
+    const uint8_t* observedClient(size_t i) const {
+        return clients_[i].count.load(std::memory_order_acquire) > 0 ? clients_[i].macs[0] : nullptr;
+    }
     /// True once a new BSSID was dropped because the table was full — the enumeration is incomplete.
     bool overflowed() const { return overflowed_.load(std::memory_order_relaxed); }
 

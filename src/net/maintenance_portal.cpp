@@ -156,6 +156,7 @@ void MaintenancePortal::handleConfig() {
     SetupFormModel model = {};
     model.deauthArmed = m_creds.deauthEnabled;
     model.pmkidSolicit = m_creds.pmkidSolicit;  // the second active-TX arm (ADR-0110 #5d).
+    model.qosNullStim = m_creds.qosNullStim;    // the third active-TX arm (ADR-0132).
     model.notifyCaptured = m_creds.notifyCaptured;
     model.notifyCracked = m_creds.notifyCracked;
     model.notifySyncError = m_creds.notifySyncError;

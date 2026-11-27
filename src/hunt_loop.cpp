@@ -280,6 +280,12 @@ uint32_t g_deauthHbDueMs = 0;
 bool g_solicitArmed = false;
 uint32_t g_solicitHbDueMs = 0;
 
+// QoS-Null stim arm state + heartbeat (ADR-0132): when armed, log the engine's QoS-Null TX counts on the
+// same 2 s cadence so a surface and the on-air verify can see a shipped binary stimulating an observed
+// client while hunting. Its own due-timer, like the solicit one.
+bool g_qosNullArmed = false;
+uint32_t g_qosNullHbDueMs = 0;
+
 // Edge-tracks the supervisor's drain counter so a submitted-store flush failure (ADR-0065 #3) is logged
 // loud once per failing drain, not re-logged every pump (§3 fail-loud, without the spam).
 uint32_t g_lastLoggedDrainCount = 0;
@@ -405,12 +411,14 @@ bool huntLoopBegin(const ProvisioningRecord& creds, const UploadSupervisorConfig
     // which holds it by ref.
     g_deauthArmed = g_creds.deauthEnabled;
     g_solicitArmed = g_creds.pmkidSolicit;
-    const bool rawTxArmed = g_deauthArmed || g_solicitArmed;
+    g_qosNullArmed = g_creds.qosNullStim;
+    const bool rawTxArmed = g_deauthArmed || g_solicitArmed || g_qosNullArmed;
     g_engine = new (g_engineStorage)
         HuntEngine(g_sniffer, g_registry, g_relay, kShippedHopChannels, kShippedHopChannelCount,
                    HuntConfig{}, rawTxArmed ? &g_rawTx : nullptr);
     g_engine->setDeauthArmed(g_deauthArmed);
     g_engine->setSolicitArmed(g_solicitArmed);
+    g_engine->setQosNullArmed(g_qosNullArmed);
     g_station = new (g_stationStorage) Esp32StationControl(g_creds.ssid, g_creds.pass);
     g_sync = new (g_syncStorage) CrackedSync(g_fetcher, *g_manifest, g_creds.key, g_bus);
     g_session = new (g_sessionStorage) ScheduledSyncSession(g_scheduler, *g_sync);
@@ -542,6 +550,11 @@ bool huntLoopBegin(const ProvisioningRecord& creds, const UploadSupervisorConfig
     Serial.println(g_solicitArmed
         ? "[SOLICIT] ARMED - soliciting clientless PMKIDs from captured APs (authorized use only)"
         : "[SOLICIT] disarmed - no PMKID solicitation (arm via the provisioning portal)");
+    // Announce the QoS-Null stim arm (ADR-0132): an armed appliance nudges observed clients (incl. on
+    // PMF-protected APs) with spoofed QoS-Null bursts. WIDS-visible. The on-air verify greps the ARMED line.
+    Serial.println(g_qosNullArmed
+        ? "[QOSNULL] ARMED - stimulating observed clients of captured APs (authorized use only)"
+        : "[QOSNULL] disarmed - no QoS-Null stimulation (arm via the provisioning portal)");
     g_supervisor->begin(millis());  // also seeds the hourly sync cadence (SyncSession::begin).
     g_ledDriver.begin();            // configure the LED GPIO now the Arduino core is up.
     g_ledSurface.begin(millis());   // light the LED in its hunting heartbeat.
@@ -623,6 +636,15 @@ void huntLoopPump() {
         Serial.printf("[SOLICIT] txOk=%lu txFail=%lu capturing=%d\n",
                       static_cast<unsigned long>(g_engine->solicitTxOk()),
                       static_cast<unsigned long>(g_engine->solicitTxFail()),
+                      g_engine->capturingBssid() != nullptr ? 1 : 0);
+    }
+    // QoS-Null heartbeat (ADR-0132): only when armed, so a disarmed shipped binary stays silent on it. The
+    // repeating txOk line is what the on-air verify gates on (the solicit/deauth boot-once lesson).
+    if (g_qosNullArmed && reached(now, g_qosNullHbDueMs)) {
+        g_qosNullHbDueMs = now + kDeauthHeartbeatMs;
+        Serial.printf("[QOSNULL] txOk=%lu txFail=%lu capturing=%d\n",
+                      static_cast<unsigned long>(g_engine->qosNullTxOk()),
+                      static_cast<unsigned long>(g_engine->qosNullTxFail()),
                       g_engine->capturingBssid() != nullptr ? 1 : 0);
     }
 }

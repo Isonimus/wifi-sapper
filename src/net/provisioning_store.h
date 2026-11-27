@@ -47,6 +47,14 @@ struct ProvisioningRecord {
     /// getBool() reads it back as false (never silent arming). Optional, like the deauth arm: never
     /// part of the credential validity gate.
     bool pmkidSolicit;
+    /// Whether the operator has *armed* QoS-Null quiet-client stimulation (ADR-0132). Default **false**,
+    /// the third decoupled active-TX arm (§4 #16 refined to three flags): the raw-TX path ships in every
+    /// binary, but the hunt loop sets this arm only when the box is checked, so a fresh, upgraded, or
+    /// unarmed device never spoofs a client's MAC. Independent of `deauthEnabled`/`pmkidSolicit`. Set from
+    /// the captive-portal checkbox; absent from NVS on a device provisioned before it existed, where
+    /// getBool() reads it back as false (never silent arming). Optional, like the other two arms: never
+    /// part of the credential validity gate.
+    bool qosNullStim;
     /// Per-type off-device push selector (ADR-0035, §4 #19). Each gates whether that notification kind
     /// reaches the webhook; the local LED/screen/serial surfaces render every fact regardless. Set from
     /// the captive-portal checkboxes and read back with behaviour-preserving defaults for a device

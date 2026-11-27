@@ -10,17 +10,20 @@ int16_t scoreTarget(const TargetScoreInputs& in) noexcept {
     // Base: the continuous signal ordering the ADR-0068 floor's two buckets discarded.
     int16_t score = static_cast<int16_t>(in.rssi) + kRssiBaseOffset;
 
-    // Client-presence boost: deauth productivity only (ADR-0128 constraint). Applied only when deauth is
-    // armed, and only ever a boost, so a zero-client AP is never penalised and a solicit-only/passive
-    // hunt scores every AP on signal alone, leaving the clientless-solicit path unstarved.
-    if (in.clientsObserved && in.deauthArmed) {
+    // Client-presence boost: client-dependent-lever productivity (ADR-0128 constraint, broadened by
+    // ADR-0132). Applied when a client was observed AND deauth OR QoS-Null is armed (both profit from an
+    // associated station), and only ever a boost, so a zero-client AP is never penalised and a
+    // solicit-only/passive hunt scores every AP on signal alone, leaving the clientless-solicit path
+    // unstarved.
+    if (in.clientsObserved && (in.deauthArmed || in.qosNullArmed)) {
         score += kClientPresenceBoost;
     }
 
-    // PMF deauth-only demote: a PMF-Required AP is unproductive when deauth is the sole lever (802.11w
-    // drops the unprotected burst, ADR-0126). Withheld when solicit is armed, since the PMKID solicit is
-    // PMF-exempt and such an AP is then a full-value target. A demote, not a skip.
-    if (in.pmfRequired && in.deauthArmed && !in.solicitArmed) {
+    // PMF deauth-only demote: a PMF-Required AP is unproductive when deauth is the sole PMF-productive
+    // lever (802.11w drops the unprotected burst, ADR-0126). Withheld when solicit or QoS-Null is armed,
+    // since both reach a PMF-Required AP (solicit is PMF-exempt, ADR-0110; QoS-Null is an unprotected data
+    // frame, ADR-0132), making such an AP a full-value target. A demote, not a skip.
+    if (in.pmfRequired && in.deauthArmed && !in.solicitArmed && !in.qosNullArmed) {
         score -= kPmfDeauthOnlyDemote;
     }
 

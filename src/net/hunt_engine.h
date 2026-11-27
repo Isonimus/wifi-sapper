@@ -31,6 +31,7 @@
 #include "net/deauth.h"  // ManagementSubtype, for the armed-deauth burst (ADR-0029).
 #include "net/handshake_collector.h"
 #include "net/pmkid_solicit.h"  // buildAuthRequest/buildAssocRequest, for the solicit injector (ADR-0110).
+#include "net/qos_null.h"  // buildQosNullFrame, for the QoS-Null quiet-client stimulator (ADR-0132).
 #include "net/handshake_consumer.h"
 #include "net/hunt_snapshot.h"  // HuntPhase (aliased as Phase), HuntSnapshot, HuntSnapshotSource (ADR-0033).
 #include "net/radio_sniffer.h"
@@ -73,6 +74,18 @@ struct HuntConfig {
     /// this has elapsed, so the real gap is this value plus at most one app-loop tick (the safe direction;
     /// the AP holds the open-auth state well beyond it). The sibling's proven 25 ms (adversary:ADR-0138).
     uint32_t solicitInterFrameMs = 25;
+    /// Cadence between QoS-Null stimulation bursts during Capturing when the QoS-Null arm is set, a
+    /// transmitter is present, and the target has an observed client (ADR-0132). Each burst is a short
+    /// inline run of qosNullBurstFrames frames with alternating PWR_MGT. Coarse by design: frequent enough
+    /// that the AP's keep-alive/anti-flood sees pressure, infrequent enough that the sniffer gets quiet
+    /// gaps to decode in. Architecture-derived from the sibling (adversary:ADR-0159, one burst/second);
+    /// tuning deferred (LEDGER), like dwell/solicit-cadence.
+    uint32_t qosNullIntervalMs = 1000;
+    /// Frames per QoS-Null burst (ADR-0132), emitted back-to-back inline on the due tick, PWR_MGT
+    /// alternating 1 (buffer) then 0 (flush). Kept even so the burst leaves the AP in the flush state, and
+    /// small so the inline cost is sub-millisecond (the loop must not block, ADR-0093 #41). The sibling's
+    /// 10 ms inter-frame spacing is dropped as it would require blocking; tuning deferred (LEDGER).
+    uint8_t qosNullBurstFrames = 10;
 };
 
 /// Exponential-backoff cooldown base (ADR-0130 #54): an AP's first empty capture window suppresses it in
@@ -114,12 +127,13 @@ public:
 
     /// @param transmitter Optional raw-TX seam (ADR-0029). A non-null transmitter means only that the
     ///        raw-TX path is *available*; it no longer alone arms anything (ADR-0110 #5, the §4 #16
-    ///        refinement). What is transmitted is gated by two independent default-off arms,
-    ///        setDeauthArmed / setSolicitArmed: deauth needs a transmitter AND the deauth arm, solicit a
-    ///        transmitter AND the solicit arm. `nullptr` (the default) is a purely passive hunt — the
-    ///        disarmed state a shipped appliance holds until the operator arms it (invariant #16). The
-    ///        engine still *builds* frames only through the pure `buildDeauthFrame`/`buildAuthRequest`/
-    ///        `buildAssocRequest`.
+    ///        refinement). What is transmitted is gated by three independent default-off arms,
+    ///        setDeauthArmed / setSolicitArmed / setQosNullArmed: deauth needs a transmitter AND the deauth
+    ///        arm, solicit a transmitter AND the solicit arm, QoS-Null a transmitter AND the QoS-Null arm
+    ///        AND an observed client on the target (ADR-0132). `nullptr` (the default) is a purely passive
+    ///        hunt — the disarmed state a shipped appliance holds until the operator arms it (invariant
+    ///        #16). The engine still *builds* frames only through the pure `buildDeauthFrame`/
+    ///        `buildAuthRequest`/`buildAssocRequest`/`buildQosNullFrame`.
     HuntEngine(RadioSniffer& sniffer, ApRegistry& registry, CaptureReadyObserver& observer,
                const uint8_t* channels, size_t channelCount, const HuntConfig& config = {},
                RawTransmitter* transmitter = nullptr);
@@ -156,6 +170,15 @@ public:
     /// built only through the pure `buildAuthRequest`/`buildAssocRequest`.
     void setSolicitArmed(bool armed) { solicitArmed_ = armed; }
 
+    /// Arm QoS-Null quiet-client stimulation (ADR-0132): during Capturing, emit QoS Null-Data bursts
+    /// spoofing an observed client's MAC with an alternating PWR_MGT bit, to flush buffered frames (a
+    /// queued GTK rekey) or trip an anti-flood teardown into a real four-way. Off by default; takes effect
+    /// only when a transmitter was injected AND the target has an observed client (ADR-0128). The third
+    /// independent arm beside deauth and solicit (§4 #16 refined to three flags); unlike deauth it is NOT
+    /// suppressed under PMF-Required, since a QoS-Null is a data frame 802.11w does not protect (its
+    /// value). App task only; frames are built only through the pure `buildQosNullFrame`.
+    void setQosNullArmed(bool armed) { qosNullArmed_ = armed; }
+
     /// Install the engine as the sniffer's consumer on the first hop channel and enter Discovering.
     /// Returns false (and stays Idle) if the sniffer could not enter promiscuous mode.
     bool begin(uint32_t nowMs);
@@ -184,6 +207,11 @@ public:
     /// surface and the on-air verify. Both stay 0 unless the solicit arm is set and a transmitter present.
     uint32_t solicitTxOk() const { return solicitTxOk_; }
     uint32_t solicitTxFail() const { return solicitTxFail_; }
+    /// Monotonic counts of QoS-Null stimulation frames the raw-TX seam accepted / rejected (ADR-0132), for a
+    /// surface and the on-air verify. Both stay 0 unless the QoS-Null arm is set, a transmitter is present,
+    /// and the target has an observed client.
+    uint32_t qosNullTxOk() const { return qosNullTxOk_; }
+    uint32_t qosNullTxFail() const { return qosNullTxFail_; }
 
     /// The live pull snapshot the HUD reads (ADR-0033, §4 #18): current phase, parked channel, discovered
     /// count, and the in-flight target's identity + which of Beacon/M1–M4 the collector holds. A
@@ -217,6 +245,17 @@ private:
     /// Build (pure) and transmit one solicit frame from @p frame of @p len bytes (0 = build failed, e.g.
     /// buffer too small); tally the outcome into the solicit counters. A build failure counts as a fail.
     void transmitSolicitFrame(const uint8_t* frame, uint16_t len);
+    /// While Capturing, QoS-Null-armed, with a transmitter and an observed client for the target, emit one
+    /// QoS-Null stimulation burst once the cadence is due (ADR-0132): qosNullBurstFrames frames back-to-back
+    /// inline with alternating PWR_MGT, then re-arm the cadence. Non-blocking (the inline burst is a
+    /// sub-millisecond run of TX calls, ADR-0093 #41). NOT suppressed under PMF-Required (the frame is a
+    /// data frame 802.11w does not protect). A no-op when disarmed, transmitter-less, or the target is
+    /// clientless. App task only (reached from tick()).
+    void maybeTransmitQosNull(uint32_t nowMs);
+    /// Build (pure) and transmit one QoS-Null frame at the current target spoofing the captured client MAC,
+    /// with @p pwrMgt and the running sequence number; tally the outcome into the QoS-Null counters. A build
+    /// failure counts as a fail (§3).
+    void transmitQosNullFrame(bool pwrMgt);
 
     /// Record how the capture window that just ended for @p bssid resolved, for the exponential backoff
     /// (ADR-0130 #54): @p captured true (a four-way OR a PMKID terminal) clears the AP's memory
@@ -243,6 +282,7 @@ private:
     RawTransmitter* transmitter_;  // null = no raw-TX path; the default (invariant #16, ADR-0110 #5).
     bool deauthArmed_ = false;     // deauth transmits only with a transmitter AND this (ADR-0110 #5).
     bool solicitArmed_ = false;    // solicit transmits only with a transmitter AND this (ADR-0110 #5).
+    bool qosNullArmed_ = false;    // QoS-Null transmits only with a transmitter, this, AND a client (ADR-0132).
     const CrackedLookup* crackedLookup_ = nullptr;  // null = target every AP (gate B off; ADR-0061 #28).
     const SubmittedLookup* submittedLookup_ = nullptr;  // null = ignore submitted state (gate C off; ADR-0065 #30).
     HandshakeCollector collector_;         // owned; re-targeted across the round-robin.
@@ -268,6 +308,12 @@ private:
     bool solicitAssocPending_ = false; // true between a sent auth and its assoc (the two-phase gap).
     uint32_t solicitTxOk_ = 0;         // solicit auth/assoc frames the seam accepted.
     uint32_t solicitTxFail_ = 0;       // solicit auth/assoc frames the seam rejected (incl. build failures).
+    uint8_t capturingClientMac_[6] = {0};  // an observed client of the current target, copied at retarget to spoof (ADR-0132).
+    bool capturingHasClient_ = false;  // whether the current target had an observed client (else QoS-Null no-ops).
+    uint32_t qosNullDueMs_ = 0;        // next QoS-Null burst deadline while Capturing; wrap-safe via reached().
+    uint16_t qosNullSeq_ = 0;          // running 802.11 sequence number across the QoS-Null stream.
+    uint32_t qosNullTxOk_ = 0;         // QoS-Null frames the seam accepted.
+    uint32_t qosNullTxFail_ = 0;       // QoS-Null frames the seam rejected (incl. build failures).
 
     /// One tracked AP's score-and-backoff memory (ADR-0130 #54), the evolution of ADR-0070's backoff
     /// entry: the consecutive-miss count feeds both the exponential cooldown and the prior-failure score
