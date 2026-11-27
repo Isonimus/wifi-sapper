@@ -28,6 +28,13 @@ namespace sapper {
 /// environment; a fuller band sets overflowed() rather than silently dropping an AP (ADR-0013).
 constexpr size_t kMaxDiscoveredAps = 64;
 
+/// The most distinct stations one AP's observed-client count tracks before it saturates (ADR-0128). A
+/// per-AP dedup table that size, so the RAM cost is bounded (kMaxDiscoveredAps * this * 6 bytes). Past
+/// it the count floors here rather than growing — "at least this many clients" is signal enough for the
+/// deauth-worth-it vs beacon-only distinction a later composite score draws. An architecture-derived
+/// default like the dwell/backoff constants (tuning deferred, LEDGER).
+constexpr size_t kMaxClientsPerAp = 4;
+
 /// The RSSI an entry carries before a beacon has set it — the weakest possible value, so an entry that
 /// was somehow never populated sorts into the deprioritised below-floor partition rather than being
 /// treated as strong (ADR-0068 fail-toward-later-but-never-missed). Every recorded AP overwrites it with
@@ -47,12 +54,33 @@ struct DiscoveredAp {
 };
 
 /**
- * @brief Accumulates the distinct APs seen in a sweep from a stream of sniffed frames.
+ * @brief The set of distinct stations seen exchanging data frames with one discovered AP (ADR-0128).
  *
- * onFrame() keeps a frame only if it is a beacon carrying a BSSID; a non-beacon or a headerless frame
- * is ignored. The first sighting of a BSSID is recorded and later sightings of it are dropped, so the
- * table holds each AP once. When the table is full a new BSSID sets overflowed() instead of being
- * silently discarded (quality bar §3).
+ * Held in a parallel array indexed alongside the AP table, **not** inside DiscoveredAp: the AP's identity
+ * is immutable once published (first-sighting-wins), whereas this tally keeps growing as data frames
+ * arrive, so the two have different concurrency lifetimes and are kept apart. Still single-producer/
+ * single-consumer: only onFrame (driver task) writes, appending a never-before-seen station MAC and then
+ * release-storing `count`; a reader (app task) loads `count` with acquire and reads only macs[0..count),
+ * each of which was fully written before the count that publishes it — the same discipline the AP table
+ * itself uses, one level down. The count saturates at kMaxClientsPerAp (the dedup table is then full, so a
+ * further distinct station cannot be deduplicated and is not counted — the figure stays a *distinct* count).
+ */
+struct ApClients {
+    uint8_t macs[kMaxClientsPerAp][6] = {{0}};
+    std::atomic<uint8_t> count{0};
+};
+
+/**
+ * @brief Accumulates the distinct APs seen in a sweep, and each AP's distinct observed clients.
+ *
+ * onFrame() records a beacon carrying a BSSID: the first sighting of a BSSID is kept and later sightings
+ * of it are dropped, so the table holds each AP once; a full table sets overflowed() rather than silently
+ * dropping an AP (quality bar §3). A **data** frame instead feeds the observed-client count: its station
+ * and BSSID are read by DS direction (stationMac/frameBssid), and if that BSSID is already discovered the
+ * station is folded into the AP's distinct-client tally (ADR-0128). An individually-addressed station seen
+ * exchanging data with an AP is evidence a deauth window could pay off, where a beacon-only AP is a
+ * solicit-or-skip candidate; the count is a signal a later composite score reads, recorded here only.
+ * Any other frame (control, non-beacon management, a data frame for an undiscovered BSSID) is ignored.
  */
 class ApRegistry : public FrameConsumer {
 public:
@@ -69,6 +97,12 @@ public:
     size_t count() const { return count_.load(std::memory_order_acquire); }
     /// The @p i-th discovered AP; @p i must be < count().
     const DiscoveredAp& at(size_t i) const { return aps_[i]; }
+    /// How many distinct stations have been seen exchanging data frames with the @p i-th AP (ADR-0128),
+    /// saturating at kMaxClientsPerAp. @p i must be < count(); read app-task-side in target selection,
+    /// never on the onFrame driver path (§4 #10). A best-effort signal: nonzero means clients were
+    /// observed, but zero is weak evidence (a client whose data frame was not sniffed during the dwell
+    /// still counts zero), so a consumer must not starve the clientless-solicit path on a zero count.
+    size_t clientCount(size_t i) const { return clients_[i].count.load(std::memory_order_acquire); }
     /// True once a new BSSID was dropped because the table was full — the enumeration is incomplete.
     bool overflowed() const { return overflowed_.load(std::memory_order_relaxed); }
 
@@ -80,7 +114,15 @@ private:
     /// Index of @p bssid in the recorded table, or -1 if not yet seen. Scans only published entries.
     int indexOf(const uint8_t* bssid) const;
 
+    /// Record a beacon's AP (the discovery path extracted from onFrame). Driver task.
+    void recordBeacon(const uint8_t* frame, uint16_t len, int8_t rssi);
+    /// Fold a data frame's station into its BSSID's client tally, if that BSSID is discovered. Driver task.
+    void recordClientFrame(const uint8_t* frame, uint16_t len);
+    /// Append @p sta to the @p ap-th AP's distinct-client set if new and not yet saturated. Driver task.
+    void noteClient(size_t ap, const uint8_t* sta);
+
     DiscoveredAp aps_[kMaxDiscoveredAps];
+    ApClients clients_[kMaxDiscoveredAps];  ///< Parallel to aps_: the observed-client tally for each AP (ADR-0128).
     std::atomic<size_t> count_{0};
     std::atomic<uint8_t> currentChannel_{0};
     std::atomic<bool> overflowed_{false};

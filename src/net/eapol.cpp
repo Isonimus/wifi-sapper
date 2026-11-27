@@ -20,6 +20,8 @@ constexpr uint16_t kBssidLen = 6;
 // Frame Control octet 0: bits 2-3 type, bits 4-7 subtype; bits 0-1 are the protocol version.
 constexpr uint8_t kFcTypeSubtypeMask = 0xFC;  ///< Everything but the version bits.
 constexpr uint8_t kFcBeacon = 0x80;           ///< Management (type 0), beacon (subtype 8).
+constexpr uint8_t kFcTypeMask = 0x0C;         ///< Type bits (2-3) alone, ignoring subtype and version.
+constexpr uint8_t kFcTypeData = 0x08;         ///< Frame type 2 (data), any subtype (incl. Null / QoS).
 
 // Frame Control octet 1: the DS bits decide where the BSSID lives.
 constexpr uint8_t kFcToDs = 0x01;
@@ -111,6 +113,11 @@ constexpr uint16_t kKeyInfoSecure = 0x0200;
 bool isBeacon(const uint8_t* frame, uint16_t len) {
     if (frame == nullptr || len < 1) return false;
     return (frame[0] & kFcTypeSubtypeMask) == kFcBeacon;
+}
+
+bool isDataFrame(const uint8_t* frame, uint16_t len) {
+    if (frame == nullptr || len < 1) return false;
+    return (frame[0] & kFcTypeMask) == kFcTypeData;  // type 2, any subtype.
 }
 
 const uint8_t* frameBssid(const uint8_t* frame, uint16_t len) {

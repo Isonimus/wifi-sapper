@@ -46,6 +46,13 @@ constexpr size_t kMaxFrameLen = 512;
 /// the two low bits are the protocol version and are masked off.
 bool isBeacon(const uint8_t* frame, uint16_t len);
 
+/// Whether @p frame is a **data** frame (Frame Control type 2), any subtype — a plain data frame, a
+/// Null-data keepalive, or a QoS variant alike. Reads only the type bits (2-3) of the first FC octet,
+/// so every data subtype counts and no management or control frame does. Used to gate observed-client
+/// counting to the frames that actually prove a station is exchanging traffic with a BSSID (ADR-0128);
+/// the DS-direction station/BSSID of such a frame are then read by stationMac()/frameBssid().
+bool isDataFrame(const uint8_t* frame, uint16_t len);
+
 /**
  * @brief Pointer to the 6-byte BSSID inside @p frame, or nullptr if @p frame is too short.
  *

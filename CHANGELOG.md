@@ -12,6 +12,8 @@ each `v*` tag, ADR-0095); this file is the curated human narrative. A live docum
 
 ## Unreleased
 
+- **The hunt now notices how many clients an access point has.** Groundwork for a smarter target choice: the AP registry now counts the distinct stations it sees exchanging data frames with each discovered access point, so a later scoring change can favour an AP with clients in sight (where a deauth can force a handshake) over a beacon-only one (better solicited clientlessly). No behaviour changes yet: the count is recorded and read by nothing but its tests, and a zero count will never be allowed to starve the clientless PMKID route (slice-0129, ADR-0128).
+
 - **The hunt no longer wastes a deauth on an access point that requires Protected Management Frames.** An armed deauth against a PMF-Required (802.11w) AP is silently dropped by its stack, so the burst was spent for nothing; the hunt now reads the PMF bit from the beacon and suppresses the deauth there while still capturing the AP passively and, if armed, soliciting a PMKID (the PMF-exempt route). Non-PMF access points are deauthed exactly as before (slice-0127, ADR-0126).
 
 - **The firmware now builds against the owned `esp32-arduino-adv-libs` v0.1.1 instead of the third-party

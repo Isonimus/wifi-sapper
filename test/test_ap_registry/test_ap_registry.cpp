@@ -19,7 +19,14 @@
 
 using namespace sapper;
 using sapper_test::buildBeacon;
+using sapper_test::buildDataFrame;
 using sapper_test::buildEapol;
+
+/// A distinct locally-administered unicast station MAC keyed by @p id (ADR-0128 client-count tests).
+static void makeClient(uint8_t out[6], uint8_t id) {
+    const uint8_t mac[6] = {0x06, 0x00, 0x00, 0x00, 0x00, id};
+    std::memcpy(out, mac, 6);
+}
 
 static const uint8_t kApA[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
 static const uint8_t kApB[6] = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE};
@@ -99,9 +106,11 @@ void test_out_of_band_ds_channel_falls_back_to_sweep_channel(void) {
     TEST_ASSERT_EQUAL_UINT8(6, reg.at(0).channel);
 }
 
-void test_non_beacon_frame_is_ignored(void) {
+void test_non_beacon_frame_does_not_discover_an_ap(void) {
+    // A data frame never creates an AP row — only a beacon discovers an AP (ADR-0128 keeps discovery
+    // beacon-only; a data frame feeds the client count of an *already*-discovered AP, tested below).
     ApRegistry reg;
-    deliver(reg, buildEapol(kApA, kClient, sapper_test::kKeyInfoM1, true));  // a data frame.
+    deliver(reg, buildEapol(kApA, kClient, sapper_test::kKeyInfoM1, true));  // a data frame for an unknown AP.
     TEST_ASSERT_EQUAL_UINT32(0, reg.count());
 }
 
@@ -189,6 +198,87 @@ void test_reset_clears_the_enumeration(void) {
     TEST_ASSERT_FALSE(reg.overflowed());
 }
 
+void test_counts_distinct_clients_per_ap(void) {
+    // A data frame exchanged with a discovered AP folds its station into that AP's distinct-client count
+    // (ADR-0128), in either DS direction; a repeat of a counted station does not double-count, and a
+    // beacon-only AP that saw no client traffic stays at zero.
+    ApRegistry reg;
+    deliver(reg, buildBeacon(kApA, "Busy", /*channel=*/1));
+    deliver(reg, buildBeacon(kApB, "Quiet", /*channel=*/6));
+
+    uint8_t c1[6], c2[6];
+    makeClient(c1, 1);
+    makeClient(c2, 2);
+    deliver(reg, buildDataFrame(kApA, c1, /*fromAp=*/false));  // station -> AP (To-DS).
+    deliver(reg, buildDataFrame(kApA, c2, /*fromAp=*/true));   // AP -> station (From-DS).
+    deliver(reg, buildDataFrame(kApA, c1, /*fromAp=*/true));   // c1 again (other direction) — already counted.
+
+    const int a = findAp(reg, kApA);
+    const int b = findAp(reg, kApB);
+    TEST_ASSERT_TRUE(a >= 0 && b >= 0);
+    TEST_ASSERT_EQUAL_UINT32(2, reg.clientCount(a));  // two distinct stations, the repeat not re-counted.
+    TEST_ASSERT_EQUAL_UINT32(0, reg.clientCount(b));  // beacon-only AP: no clients observed.
+}
+
+void test_client_frame_for_undiscovered_ap_is_dropped(void) {
+    // A data frame whose BSSID has no beacon yet is dropped, not attributed to another AP (ADR-0128):
+    // the station belongs to an AP we have not discovered, so it neither creates a row nor bleeds in.
+    ApRegistry reg;
+    deliver(reg, buildBeacon(kApA, "Known", /*channel=*/1));
+    uint8_t c1[6];
+    makeClient(c1, 1);
+    deliver(reg, buildDataFrame(kApB, c1, /*fromAp=*/false));  // kApB never beaconed.
+
+    TEST_ASSERT_EQUAL_UINT32(1, reg.count());          // no AP row created for kApB,
+    const int a = findAp(reg, kApA);
+    TEST_ASSERT_TRUE(a >= 0);
+    TEST_ASSERT_EQUAL_UINT32(0, reg.clientCount(a));   // and kApA's count is untouched.
+}
+
+void test_group_addressed_station_is_not_counted(void) {
+    // A From-DS frame's "station" is its destination, which can be a multicast/broadcast address; that is
+    // not an individual client and must not inflate the count (ADR-0128).
+    ApRegistry reg;
+    deliver(reg, buildBeacon(kApA, "Net", /*channel=*/1));
+    const uint8_t broadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    const uint8_t multicast[6] = {0x01, 0x00, 0x5E, 0x00, 0x00, 0x01};
+    deliver(reg, buildDataFrame(kApA, broadcast, /*fromAp=*/true));
+    deliver(reg, buildDataFrame(kApA, multicast, /*fromAp=*/true));
+
+    const int a = findAp(reg, kApA);
+    TEST_ASSERT_TRUE(a >= 0);
+    TEST_ASSERT_EQUAL_UINT32(0, reg.clientCount(a));
+}
+
+void test_client_count_saturates_at_the_cap(void) {
+    // More distinct stations than the dedup table tracks saturate the count at kMaxClientsPerAp rather
+    // than growing unbounded — "at least this many" is signal enough, and the figure stays distinct (ADR-0128).
+    ApRegistry reg;
+    deliver(reg, buildBeacon(kApA, "Crowd", /*channel=*/1));
+    for (uint8_t i = 0; i < kMaxClientsPerAp + 2; ++i) {
+        uint8_t c[6];
+        makeClient(c, static_cast<uint8_t>(i + 1));
+        deliver(reg, buildDataFrame(kApA, c, /*fromAp=*/false));
+    }
+    const int a = findAp(reg, kApA);
+    TEST_ASSERT_TRUE(a >= 0);
+    TEST_ASSERT_EQUAL_UINT32(kMaxClientsPerAp, reg.clientCount(a));
+}
+
+void test_reset_clears_client_counts(void) {
+    // reset() zeroes the observed-client tallies too, so a reused AP index starts fresh (ADR-0128).
+    ApRegistry reg;
+    deliver(reg, buildBeacon(kApA, "Net", /*channel=*/1));
+    uint8_t c1[6];
+    makeClient(c1, 1);
+    deliver(reg, buildDataFrame(kApA, c1, /*fromAp=*/false));
+    TEST_ASSERT_EQUAL_UINT32(1, reg.clientCount(findAp(reg, kApA)));
+
+    reg.reset();
+    deliver(reg, buildBeacon(kApA, "Net", /*channel=*/1));  // re-discovered at the same index 0.
+    TEST_ASSERT_EQUAL_UINT32(0, reg.clientCount(findAp(reg, kApA)));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_records_distinct_aps_with_ssid_and_ds_channel);
@@ -196,12 +286,17 @@ int main(int, char**) {
     RUN_TEST(test_channel_falls_back_to_sweep_channel_when_ds_param_absent);
     RUN_TEST(test_ds_param_channel_overrides_sweep_channel);
     RUN_TEST(test_out_of_band_ds_channel_falls_back_to_sweep_channel);
-    RUN_TEST(test_non_beacon_frame_is_ignored);
+    RUN_TEST(test_non_beacon_frame_does_not_discover_an_ap);
     RUN_TEST(test_hidden_ssid_ap_is_recorded_with_empty_name);
     RUN_TEST(test_records_open_flag_from_privacy_bit);
     RUN_TEST(test_records_pmf_required_flag_from_rsn_ie);
     RUN_TEST(test_plain_encrypted_ap_is_not_pmf_required);
     RUN_TEST(test_records_rssi_from_the_seam_first_sighting_wins);
+    RUN_TEST(test_counts_distinct_clients_per_ap);
+    RUN_TEST(test_client_frame_for_undiscovered_ap_is_dropped);
+    RUN_TEST(test_group_addressed_station_is_not_counted);
+    RUN_TEST(test_client_count_saturates_at_the_cap);
+    RUN_TEST(test_reset_clears_client_counts);
     RUN_TEST(test_overflow_is_reported_not_silently_dropped);
     RUN_TEST(test_reset_clears_the_enumeration);
     return UNITY_END();

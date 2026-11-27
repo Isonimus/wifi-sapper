@@ -9,6 +9,15 @@
 #include "net/eapol.h"
 
 namespace sapper {
+namespace {
+
+/// Whether @p mac is group-addressed (the I/G bit, bit 0 of the first octet) — a multicast or broadcast
+/// destination, not an individual station. A From-DS data frame's "station" address is its destination,
+/// which can be a group address; counting one would inflate the client tally with traffic not bound to a
+/// real client, so it is skipped (ADR-0128).
+bool isGroupAddressed(const uint8_t* mac) { return (mac[0] & 0x01) != 0; }
+
+}  // namespace
 
 int ApRegistry::indexOf(const uint8_t* bssid) const {
     // Only the producer (onFrame) calls this, so a relaxed load of its own count is enough; the
@@ -21,7 +30,16 @@ int ApRegistry::indexOf(const uint8_t* bssid) const {
 }
 
 void ApRegistry::onFrame(const uint8_t* frame, uint16_t len, int8_t rssi) {
-    if (!isBeacon(frame, len)) return;  // discovery reads beacons; ignore everything else.
+    // A beacon discovers an AP; a data frame feeds an already-discovered AP's observed-client count
+    // (ADR-0128). Everything else (control, other management) is ignored.
+    if (isBeacon(frame, len)) {
+        recordBeacon(frame, len, rssi);
+        return;
+    }
+    if (isDataFrame(frame, len)) recordClientFrame(frame, len);
+}
+
+void ApRegistry::recordBeacon(const uint8_t* frame, uint16_t len, int8_t rssi) {
     const uint8_t* bssid = frameBssid(frame, len);
     if (bssid == nullptr) return;  // too short to carry a BSSID.
 
@@ -51,7 +69,32 @@ void ApRegistry::onFrame(const uint8_t* frame, uint16_t len, int8_t rssi) {
     count_.store(n + 1, std::memory_order_release);
 }
 
+void ApRegistry::recordClientFrame(const uint8_t* frame, uint16_t len) {
+    const uint8_t* sta = stationMac(frame, len);
+    if (sta == nullptr) return;              // not an infrastructure (To-DS xor From-DS) data frame.
+    if (isGroupAddressed(sta)) return;        // a multicast/broadcast address is not an individual client.
+    const uint8_t* bssid = frameBssid(frame, len);
+    if (bssid == nullptr) return;             // too short to carry a BSSID.
+    const int i = indexOf(bssid);
+    if (i < 0) return;                        // the AP is not discovered yet; its beacon lands first.
+    noteClient(static_cast<size_t>(i), sta);
+}
+
+void ApRegistry::noteClient(size_t ap, const uint8_t* sta) {
+    ApClients& c = clients_[ap];
+    const uint8_t n = c.count.load(std::memory_order_relaxed);  // producer-only write path; relaxed read of own count.
+    for (uint8_t k = 0; k < n; ++k) {
+        if (std::memcmp(c.macs[k], sta, sizeof(c.macs[k])) == 0) return;  // already counted this station.
+    }
+    if (n >= kMaxClientsPerAp) return;  // dedup table full: cannot keep the count distinct, so stop (saturate).
+    // Write the MAC fully before the release-store on count publishes it to the app-task reader.
+    std::memcpy(c.macs[n], sta, sizeof(c.macs[n]));
+    c.count.store(static_cast<uint8_t>(n + 1), std::memory_order_release);
+}
+
 void ApRegistry::reset() {
+    // Clear the client tallies before republishing an empty table, so a reused AP index starts at zero.
+    for (size_t i = 0; i < kMaxDiscoveredAps; ++i) clients_[i].count.store(0, std::memory_order_relaxed);
     count_.store(0, std::memory_order_release);
     overflowed_.store(false, std::memory_order_relaxed);
 }

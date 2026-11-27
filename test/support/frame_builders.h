@@ -90,6 +90,26 @@ inline std::vector<uint8_t> withRsnPmf(std::vector<uint8_t> beacon, RsnPmf pmf, 
     return beacon;
 }
 
+/// Build a minimal 802.11 **data** frame (no payload) between @p bssid and @p station, for the
+/// observed-client count (ADR-0128). @p fromAp true = AP→station (From-DS: Addr1 station, Addr2 BSSID);
+/// false = station→AP (To-DS: Addr1 BSSID, Addr2 station). A 24-byte header with no body is a valid
+/// Null-data frame, which is exactly the keepalive an idle client emits, so it is the honest minimal
+/// case for "a station exchanged data with this AP". Addr3 is the BSSID, as in an infrastructure frame.
+inline std::vector<uint8_t> buildDataFrame(const uint8_t bssid[6], const uint8_t station[6], bool fromAp) {
+    std::vector<uint8_t> f(24, 0);
+    f[0] = 0x08;                  // FC octet 0: data frame (type 2, subtype 0).
+    f[1] = fromAp ? 0x02 : 0x01;  // From-DS or To-DS.
+    if (fromAp) {
+        std::memcpy(&f[4], station, 6);   // Addr1: destination = station.
+        std::memcpy(&f[10], bssid, 6);    // Addr2: BSSID.
+    } else {
+        std::memcpy(&f[4], bssid, 6);     // Addr1: BSSID.
+        std::memcpy(&f[10], station, 6);  // Addr2: source = station.
+    }
+    std::memcpy(&f[16], bssid, 6);        // Addr3: BSSID.
+    return f;
+}
+
 /// Build an EAPOL-Key data frame for @p bssid carrying @p keyInfo. @p fromAp true = AP→client
 /// (From-DS, BSSID in Addr2); false = client→AP (To-DS, BSSID in Addr1). @p extraKeyDataLen pads the
 /// EAPOL body past the 99-byte minimum (default 0) so a test can build a large-but-valid M2 near

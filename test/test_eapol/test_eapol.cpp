@@ -164,6 +164,20 @@ void test_is_beacon(void) {
     TEST_ASSERT_FALSE(isBeacon(data.data(), data.size()));
 }
 
+void test_is_data_frame(void) {
+    // A data frame (FC type 2) of any subtype is a data frame; a beacon (management) and a control
+    // frame are not; a headerless frame is not (ADR-0128 gates observed-client counting on this).
+    std::vector<uint8_t> nullData = sapper_test::buildDataFrame(kBssid, kClient, /*fromAp=*/false);
+    std::vector<uint8_t> eapolData = buildEapol(kBssid, kClient, sapper_test::kKeyInfoM1, true);
+    std::vector<uint8_t> beacon = buildBeacon(kBssid, "TestNet");
+    std::vector<uint8_t> rts = {0xB4, 0x00};  // FC type 1 (control), subtype RTS.
+    TEST_ASSERT_TRUE(isDataFrame(nullData.data(), nullData.size()));
+    TEST_ASSERT_TRUE(isDataFrame(eapolData.data(), eapolData.size()));
+    TEST_ASSERT_FALSE(isDataFrame(beacon.data(), beacon.size()));
+    TEST_ASSERT_FALSE(isDataFrame(rts.data(), rts.size()));
+    TEST_ASSERT_FALSE(isDataFrame(nullptr, 0));
+}
+
 void test_beacon_channel_from_ds_param(void) {
     // The DS Parameter Set IE (appended after the SSID) is the AP's own channel statement.
     std::vector<uint8_t> beacon = buildBeacon(kBssid, "Named", /*channel=*/11);
@@ -294,6 +308,7 @@ int main(int, char**) {
     RUN_TEST(test_oversize_ssid_ie_is_rejected);
     RUN_TEST(test_beacon_without_ssid_ie_reports_absent);
     RUN_TEST(test_is_beacon);
+    RUN_TEST(test_is_data_frame);
     RUN_TEST(test_beacon_channel_from_ds_param);
     RUN_TEST(test_beacon_channel_absent_is_zero);
     RUN_TEST(test_beacon_channel_out_of_band_is_zero);
