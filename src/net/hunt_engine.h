@@ -26,6 +26,7 @@
 #include <cstdint>
 
 #include "net/ap_registry.h"
+#include "net/autohunt_scoring.h"  // scoreTarget / TargetScoreInputs, for composite target selection (ADR-0130).
 #include "net/channel_hopper.h"
 #include "net/deauth.h"  // ManagementSubtype, for the armed-deauth burst (ADR-0029).
 #include "net/handshake_collector.h"
@@ -74,27 +75,27 @@ struct HuntConfig {
     uint32_t solicitInterFrameMs = 25;
 };
 
-/// The RSSI partition floor for target ordering (ADR-0068 #31): an AP at or above it is attempted before
-/// any below it. -80 dBm is the measured knee from the `field-2026-10-01` run
-/// (artifacts/0068-field-2026-10-01.txt) — capture rate was 48% in the -70..-80 band and 2% below -80.
-/// A constant, not a HuntConfig field: it is a measured default with no present need to vary per instance
-/// (KISS); a future tuning pass would supersede this value, not make it runtime-configurable.
-constexpr int8_t kRssiFloor = -80;
-
-/// Never-captured-AP backoff (ADR-0070 #32): an AP that yields no wpa-sec-valid handshake in this many
-/// consecutive capture windows is treated as client-less/PMF (demonstrated unproductivity) and skipped in
-/// target selection for a cadence — reclaiming the windows the RSSI floor cannot (a strong client-less AP
-/// sits in the floor's first-attempted partition, so #31 cannot help it). Architecture-derived over the
-/// `field-2026-10-01` run, not a measurement (LEDGER tuning), like dwell/settle/deauth-cadence.
-constexpr uint16_t kBackoffMissThreshold = 3;
-/// Enumeration cycles a backed-off AP is suppressed before one re-attempt (ADR-0070 #32). Deprioritise for
-/// a cadence, never permanently skip: a client that associates later is still caught within this bound, and
-/// a still-empty retry re-suppresses it (one window per cadence, not a renewed N-window run).
-constexpr uint32_t kBackoffCadenceCycles = 5;
-/// The most APs the backoff table tracks at once — one discovery sweep's worth (ADR-0070 #32). Beyond it
-/// the least-penalised entry is evicted; a mis-eviction only drops a backoff (the AP is re-attempted),
-/// never a missed capture, so the bound fails toward attempting.
-constexpr size_t kMaxBackoffEntries = kMaxDiscoveredAps;
+/// Exponential-backoff cooldown base (ADR-0130 #54): an AP's first empty capture window suppresses it in
+/// target selection for this long before it is eligible again. Each further consecutive miss doubles the
+/// cooldown (bounded by kCooldownShiftCap) up to kMaxCooldownMs. Supersedes ADR-0070's fixed
+/// miss/cycle cadence: the cooldown grows with demonstrated unproductivity, so a genuinely dead AP spends
+/// fewer windows while a briefly-idle one is retried sooner than the old three-miss cliff. Carried from
+/// the sibling's measured as-built value (adversary:ADR-0161); architecture-derived against our window
+/// cadence, tuning deferred (LEDGER), like dwell/settle/deauth-cadence.
+constexpr uint32_t kBaseCooldownMs = 60UL * 1000;
+/// Ceiling on the exponential cooldown (ADR-0130 #54): a demonstrably dead AP is still re-attempted at
+/// least this often, so no targetable handshake is permanently forfeited (ADR-0070's retained
+/// bounded-re-attempt principle, now time-based). 15 minutes.
+constexpr uint32_t kMaxCooldownMs = 15UL * 60 * 1000;
+/// Cap on the left-shift of the cooldown doubling (ADR-0130 #54): the schedule is
+/// kBaseCooldownMs << min(misses - 1, this), i.e. 60s, 120s, 240s, 480s, 960s (clamped to the 900s
+/// ceiling), then the ceiling. Pins the doubling count and keeps the shift from overflowing.
+constexpr uint32_t kCooldownShiftCap = 4;
+/// The most APs the per-target memory table tracks at once (ADR-0130 #54) — one discovery sweep's worth,
+/// as ADR-0070's backoff table was. Beyond it the soonest-eligible entry is evicted; a mis-eviction only
+/// drops a memory (the AP is re-attempted fresh), never a missed capture, so the bound fails toward
+/// attempting.
+constexpr size_t kMaxTargetMemoryEntries = kMaxDiscoveredAps;
 
 /**
  * @brief Drives the endless discover→capture→discover loop over the capture seams.
@@ -196,8 +197,8 @@ private:
 
     void enterQuiesce(uint32_t nowMs, Resume resume);
     void doEnterDiscovering(uint32_t nowMs);
-    /// Try to start capturing from targetIndex_, skipping any target whose channel the radio rejects;
-    /// falls back to discovery if none remain (ADR-0015 decision #5).
+    /// Select and start capturing the maximum-scoring eligible target this cycle (ADR-0130 #54), skipping
+    /// any whose channel the radio rejects; falls back to discovery if none remain (ADR-0015 decision #5).
     void doStartCapturing(uint32_t nowMs);
     void advanceTarget(uint32_t nowMs);
     /// Retune the radio to @p channel and, only on success, record it as the parked channel and the
@@ -217,19 +218,24 @@ private:
     /// buffer too small); tally the outcome into the solicit counters. A build failure counts as a fail.
     void transmitSolicitFrame(const uint8_t* frame, uint16_t len);
 
-    /// Record how the capture window that just ended for @p bssid resolved, for the never-captured backoff
-    /// (ADR-0070 #32): @p captured true clears the AP's miss record (rehabilitated), false increments its
-    /// consecutive-miss count and, at kBackoffMissThreshold, suppresses it for kBackoffCadenceCycles cycles.
-    /// App task only (the Quiescing-resume handler), never onFrame — §4 #8/#10 hold.
-    void registerCaptureOutcome(const uint8_t* bssid, bool captured);
-    /// Whether @p bssid is currently in backoff (its suppression horizon is still ahead of the cycle
-    /// counter), so target selection skips it this cycle (ADR-0070 #32). App task only.
-    bool isBackedOff(const uint8_t* bssid) const;
-    /// Index of @p bssid in the packed backoff table, or -1 if not tracked (ADR-0070 #32).
-    int indexOfBackoff(const uint8_t* bssid) const;
-    /// Insert @p bssid into the backoff table (miss count 0), evicting the least-penalised entry if it is
-    /// full; returns its index (ADR-0070 #32). Eviction fails toward attempting — see kMaxBackoffEntries.
-    int insertBackoff(const uint8_t* bssid);
+    /// Record how the capture window that just ended for @p bssid resolved, for the exponential backoff
+    /// (ADR-0130 #54): @p captured true (a four-way OR a PMKID terminal) clears the AP's memory
+    /// (rehabilitated: attempts 0, no cooldown), false increments its consecutive-miss count and sets a
+    /// cooldown of kBaseCooldownMs doubled per miss up to kMaxCooldownMs from @p nowMs. App task only (the
+    /// Quiescing-resume handler), never onFrame — §4 #8/#10 hold.
+    void registerCaptureOutcome(const uint8_t* bssid, bool captured, uint32_t nowMs);
+    /// Whether @p bssid is currently in cooldown at @p nowMs (its nextEligibleMs is still ahead), so
+    /// target selection hard-skips it regardless of score (ADR-0130 #54). Wrap-safe. App task only.
+    bool cooldownActive(const uint8_t* bssid, uint32_t nowMs) const;
+    /// How many consecutive empty windows @p bssid has accrued (its prior-failure score term, ADR-0130
+    /// #54), or 0 if not tracked. App task only.
+    uint8_t priorFailures(const uint8_t* bssid) const;
+    /// Index of @p bssid in the packed per-target memory table, or -1 if not tracked (ADR-0130 #54).
+    int indexOfMemory(const uint8_t* bssid) const;
+    /// Insert @p bssid into the memory table (attempts 0, no cooldown), evicting the soonest-eligible
+    /// entry if it is full; returns its index (ADR-0130 #54). Eviction fails toward attempting — see
+    /// kMaxTargetMemoryEntries.
+    int insertMemory(const uint8_t* bssid);
 
     RadioSniffer& sniffer_;
     ApRegistry& registry_;
@@ -249,10 +255,7 @@ private:
     Resume resume_ = Resume::Discovering;
     uint32_t phaseDeadlineMs_ = 0;  // Discovering/Capturing window end.
     uint32_t quiesceUntilMs_ = 0;   // Quiescing settle end.
-    size_t targetCount_ = 0;        // snapshot of registry.count() at discovery's end.
-    size_t targetIndex_ = 0;        // round-robin cursor into the snapshot.
-    bool belowFloorPass_ = false;   // false = attempting the >= kRssiFloor partition, true = the below one (ADR-0068 #31).
-    uint32_t cycleCounter_ = 0;     // enumeration-cycle count (bumped at each discovery snapshot); drives backoff expiry (ADR-0070 #32).
+    size_t targetCount_ = 0;        // snapshot of registry.count() at discovery's end; the frozen capture pool.
     uint8_t parkedChannel_ = 0;     // the channel the radio last accepted.
     uint32_t deauthDueMs_ = 0;      // next-burst deadline while Capturing (armed); wrap-safe via reached().
     uint32_t deauthTxOk_ = 0;       // deauth/disassoc frames the seam accepted.
@@ -266,16 +269,24 @@ private:
     uint32_t solicitTxOk_ = 0;         // solicit auth/assoc frames the seam accepted.
     uint32_t solicitTxFail_ = 0;       // solicit auth/assoc frames the seam rejected (incl. build failures).
 
-    /// One tracked AP's capture-attempt history for the never-captured backoff (ADR-0070 #32). The table is
-    /// a packed array scanned linearly (<= kMaxDiscoveredAps entries, app-task only), so no index structure
-    /// earns its keep at this size (KISS).
-    struct BackoffEntry {
+    /// One tracked AP's score-and-backoff memory (ADR-0130 #54), the evolution of ADR-0070's backoff
+    /// entry: the consecutive-miss count feeds both the exponential cooldown and the prior-failure score
+    /// term. A packed array scanned linearly (<= kMaxDiscoveredAps entries, app-task only), so no index
+    /// structure earns its keep at this size (KISS). In-memory only: no persisted per-BSSID state (ADR-0130).
+    struct TargetMemory {
         uint8_t bssid[6] = {0};
-        uint16_t consecutiveMisses = 0;  // empty capture windows in a row; reset only by a capture.
-        uint32_t backoffUntilCycle = 0;  // skipped while cycleCounter_ < this; 0 = not currently backed off.
+        uint8_t attempts = 0;          // consecutive empty capture windows; reset to 0 by a capture.
+        uint32_t nextEligibleMs = 0;   // selection skips while nowMs is before this; 0 = eligible now.
     };
-    BackoffEntry backoff_[kMaxBackoffEntries];
-    size_t backoffCount_ = 0;  // occupied entries, packed in [0, backoffCount_).
+    TargetMemory memory_[kMaxTargetMemoryEntries];
+    size_t memoryCount_ = 0;  // occupied entries, packed in [0, memoryCount_).
+
+    /// Per-sweep "already attempted this enumeration cycle" marks, indexed by registry position (ADR-0130
+    /// #54). The registry is frozen for a capture cycle (append-only, snapshotted at targetCount_), so the
+    /// index is stable; reset at each discovery snapshot. Load-bearing: it is the max-score analogue of the
+    /// superseded discovery-order cursor, stopping a just-captured strong AP (memory cleared, no cooldown)
+    /// from being re-selected as the maximum in a tight loop before the manifest gate catches up.
+    bool attemptedThisCycle_[kMaxDiscoveredAps] = {false};
 };
 
 }  // namespace sapper

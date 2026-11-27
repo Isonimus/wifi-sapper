@@ -2,10 +2,10 @@
 id: '0068'
 title: "Widen the raw-bytes seam for an RSSI-floor target order — the field run showed capture rate tracks signal"
 type: architecture
-status: accepted
+status: superseded
 date: 2026-10-01
 supersedes: []
-superseded_by: []
+superseded_by: ['0130']
 ---
 
 ## Context
@@ -109,3 +109,13 @@ signal tail**. Quantified: restricting attempts to `>= -80` dBm keeps **101 of 1
 - ADR-0067 decisions 1 (no channel grouping), 2 (no WPA2-preference), and 4 (no feature/slice yet) stand.
   This ADR resolves only its decision 3 — the deferred seam decision — exactly as that decision said a
   follow-up ADR would.
+
+## Amendment — 2026-11-27: only the ordering decision is superseded
+
+ADR-0130 supersedes this ADR, but only its **target-ordering** decision (the binary RSSI floor, §4
+#31): the floor's two buckets are replaced by a continuous composite per-target score that reads the
+same discovery RSSI as one term. This ADR's **other** decision, the widening of the
+`FrameConsumer`/`RadioSniffer` RX seam to forward the receiver's `rssi` datum (§4 #8), is **retained
+and depended upon** by ADR-0130, which reads that datum to score. §4 #8 stands with this ADR as its
+authority; a superseded status here does not withdraw the seam. The split is recorded at the source so
+a future reader does not read the supersession as retiring the seam.

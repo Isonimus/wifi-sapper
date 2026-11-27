@@ -27,10 +27,13 @@
 
 using namespace sapper;
 using sapper_test::buildBeacon;
+using sapper_test::buildDataFrame;
 using sapper_test::buildEapol;
 using sapper_test::buildPmkidM1;
 using sapper_test::FakeRadioSniffer;
 using sapper_test::FakeRawTransmitter;
+using sapper_test::RsnPmf;
+using sapper_test::withRsnPmf;
 
 static const uint8_t kApA[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
 static const uint8_t kApB[6] = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE};
@@ -46,10 +49,10 @@ static const uint8_t kPmkid[16] = {
 static constexpr uint8_t kFcAuth = 0xB0;
 static constexpr uint8_t kFcAssocReq = 0x00;
 
-// Signal levels straddling the ADR-0068 kRssiFloor (-80) for the RSSI-floor ordering tests. kStrongRssi and
-// kVeryStrongRssi are both above the floor (kVeryStrongRssi the stronger, to prove no strongest-first sort
-// within a partition); kWeakRssi is below it. The default deliver() rssi is strong, so every other test's
-// APs share the above-floor partition and keep their plain discovery-order sequence.
+// Distinct signal levels for the composite-score ordering tests (ADR-0130): the score orders strongest
+// first, so these three rank kVeryStrongRssi > kStrongRssi > kWeakRssi. The default deliver() rssi
+// (kDefaultDeliverRssi, -40) sits between, so every other test's equal-RSSI APs tie on the base term and
+// keep their discovery-order sequence (a tie resolves to the first-found maximum).
 static constexpr int8_t kVeryStrongRssi = -30;
 static constexpr int8_t kStrongRssi = -45;
 static constexpr int8_t kWeakRssi = -85;
@@ -808,13 +811,11 @@ void test_all_submitted_degrades_to_rediscovery_not_a_spin(void) {
     TEST_ASSERT_EQUAL_UINT32(0, observer.captured.size());  // nothing was captured.
 }
 
-// --- RSSI-floor target ordering (slice-0069 Scenarios A, B, C; ADR-0068 #31) ------------------------
+// --- Composite-score target ordering (slice-0131 Scenarios A-D; ADR-0130 #54) -----------------------
 
 // Walk `count` capture windows to their timeout (no handshake delivered) and return the order in which the
-// engine entered Capturing — the attempt order target selection produced across both floor partitions.
-// Mirrors the round-robin walk's cadence; the pass flip happens inside doStartCapturing, needing no extra
-// tick, so the same per-target cadence covers it. Expects the engine already snapshotted (post discovery
-// tick) and about to leave its first quiesce at @p startMs.
+// engine entered Capturing — the attempt order target selection produced. Expects the engine already
+// snapshotted (post discovery tick) and about to leave its first quiesce at @p startMs.
 static std::vector<std::array<uint8_t, 6>> recordCaptureAttemptOrder(HuntEngine& engine, uint32_t startMs,
                                                                      int count) {
     std::vector<std::array<uint8_t, 6>> order;
@@ -833,42 +834,41 @@ static std::vector<std::array<uint8_t, 6>> recordCaptureAttemptOrder(HuntEngine&
     return order;
 }
 
-void test_strong_ap_is_attempted_before_a_weaker_one(void) {
-    // Scenario A: W (kApA) is weak (< -80) and discovered first; S (kApB) is strong (>= -80) and discovered
-    // second. The floor must attempt the strong partition first, so S is captured before W despite being
-    // discovered later — inverting discovery order. Fail-before: without the floor skip, W is attempted
-    // first (plain discovery order).
+void test_stronger_ap_is_attempted_before_a_weaker_one(void) {
+    // Scenario A: W (kApA) is the weaker signal and discovered first; S (kApB) is stronger and discovered
+    // second. The composite score orders by RSSI (base = rssi + 100), so S outscores W and is attempted
+    // first despite being discovered later. Fail-before (plain discovery order): W first.
     FakeRadioSniffer sniffer;
     RecordingObserver observer;
     ApRegistry registry;
     HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig());
 
     TEST_ASSERT_TRUE(engine.begin(0));
-    sniffer.deliver(buildBeacon(kApA, "Weak", 1), kWeakRssi);      // index 0 — below the floor.
-    sniffer.deliver(buildBeacon(kApB, "Strong", 6), kStrongRssi);  // index 1 — at or above the floor.
+    sniffer.deliver(buildBeacon(kApA, "Weak", 1), kWeakRssi);      // index 0 — weaker.
+    sniffer.deliver(buildBeacon(kApB, "Strong", 6), kStrongRssi);  // index 1 — stronger.
     engine.tick(30);  // discovery ends -> quiesce toward capture.
 
     const std::vector<std::array<uint8_t, 6>> order = recordCaptureAttemptOrder(engine, 35, 2);
     TEST_ASSERT_EQUAL_UINT32(2, order.size());
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApB, order[0].data(), 6);  // strong S first, though discovered later.
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApA, order[1].data(), 6);  // weak W deprioritised to the second pass.
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApB, order[0].data(), 6);  // stronger S first, though discovered later.
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApA, order[1].data(), 6);  // weaker W deprioritised, still attempted.
 }
 
-void test_weak_ap_is_still_captured_when_nothing_stronger_remains(void) {
-    // Scenario B (deprioritise, never skip): the only discovered AP is weak (< -80). Pass 1 (strong) finds
-    // nothing and flips to pass 2, which still attempts the weak AP, so its handshake is captured — no
-    // targetable handshake is forfeited. Fail-before: a floor that *skipped* the weak tail (never flipping
-    // to pass 2) would re-discover and capture nothing.
+void test_a_lone_weak_ap_is_still_captured_deprioritise_never_skip(void) {
+    // Scenario B (deprioritise, never skip — ADR-0068's retained principle): the only discovered AP is weak.
+    // It is the maximum-scoring candidate (the only one), so it is attempted and its handshake captured — no
+    // targetable handshake is forfeited by a low score. Fail-before: a mechanism that *skipped* a weak AP
+    // would re-discover and capture nothing.
     FakeRadioSniffer sniffer;
     RecordingObserver observer;
     ApRegistry registry;
     HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig());
 
     TEST_ASSERT_TRUE(engine.begin(0));
-    sniffer.deliver(buildBeacon(kApA, "Weak", 1), kWeakRssi);  // the only AP, below the floor.
+    sniffer.deliver(buildBeacon(kApA, "Weak", 1), kWeakRssi);  // the only AP, a weak signal.
     engine.tick(30);  // discovery ends -> quiesce toward capture.
 
-    engine.tick(35);  // settle elapsed -> pass 1 empty, flip to pass 2, capture the weak AP.
+    engine.tick(35);  // settle elapsed -> the lone weak AP is the max, attempted.
     TEST_ASSERT_EQUAL(static_cast<int>(HuntEngine::Phase::Capturing), static_cast<int>(engine.phase()));
     TEST_ASSERT_TRUE(bssidIs(engine.capturingBssid(), kApA));  // the weak AP is attempted, not skipped.
 
@@ -879,30 +879,96 @@ void test_weak_ap_is_still_captured_when_nothing_stronger_remains(void) {
     TEST_ASSERT_EQUAL_UINT8_ARRAY(kApA, observer.captured[0].data(), 6);  // the weak handshake landed.
 }
 
-void test_discovery_order_is_kept_within_a_partition_no_rssi_sort(void) {
-    // Scenario C: S1 (kApA) strong but the weaker of the two strong APs, discovered first; S2 (kApB) strong
-    // and stronger, discovered second; W (kApC) weak, third. The attempt order must be S1, S2 (discovery
-    // order within the strong partition — NOT strongest-first, which would put S2 before S1), then W (the
-    // weak partition). Fail-before: a strongest-first sort would order S2 before S1.
+void test_targets_are_rssi_ordered_strongest_first(void) {
+    // Scenario C (the supersession of ADR-0068 #31): three APs of distinct signal, strongest discovered
+    // last. The composite score sorts them strongest-first — S2 (very strong, idx1), S1 (strong, idx0), W
+    // (weak, idx2) — which INVERTS the superseded floor's "discovery order within a partition, no RSSI
+    // sort". Fail-before (the old floor): S1 before S2 (discovery order).
     FakeRadioSniffer sniffer;
     RecordingObserver observer;
     ApRegistry registry;
     HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig());
 
     TEST_ASSERT_TRUE(engine.begin(0));
-    sniffer.deliver(buildBeacon(kApA, "Strong1", 1), kStrongRssi);       // index 0 — strong, the weaker one.
-    sniffer.deliver(buildBeacon(kApB, "Strong2", 6), kVeryStrongRssi);   // index 1 — strong, the stronger one.
-    sniffer.deliver(buildBeacon(kApC, "Weak", 11), kWeakRssi);           // index 2 — below the floor.
+    sniffer.deliver(buildBeacon(kApA, "Strong1", 1), kStrongRssi);       // index 0 — strong.
+    sniffer.deliver(buildBeacon(kApB, "Strong2", 6), kVeryStrongRssi);   // index 1 — the strongest.
+    sniffer.deliver(buildBeacon(kApC, "Weak", 11), kWeakRssi);           // index 2 — the weakest.
     engine.tick(30);  // discovery ends -> quiesce toward capture.
 
     const std::vector<std::array<uint8_t, 6>> order = recordCaptureAttemptOrder(engine, 35, 3);
     TEST_ASSERT_EQUAL_UINT32(3, order.size());
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApA, order[0].data(), 6);  // S1 before S2: discovery order, no sort.
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApB, order[1].data(), 6);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApC, order[2].data(), 6);  // weak partition last.
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApB, order[0].data(), 6);  // S2 first: strongest, though discovered second.
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApA, order[1].data(), 6);  // S1 next.
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApC, order[2].data(), 6);  // weak last.
 }
 
-// --- Never-captured-AP backoff (slice-0071 Scenarios A-D; ADR-0070 #32) -----------------------------
+void test_client_observed_ap_is_attempted_before_a_beacon_only_ap_of_equal_signal(void) {
+    // Scenario D (client-presence boost, ADR-0128 consumer): two APs of equal signal; kApB has an observed
+    // client (a data frame heard this sweep), kApA does not. With deauth armed the client AP scores +15 and
+    // is attempted first, inverting discovery order. Fail-before (no boost): equal score -> discovery order
+    // (kApA first). The boost weights deauth productivity only, so deauth is armed here.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig());
+    engine.setDeauthArmed(true);  // the client boost applies only when deauth is armed (score reads the arm).
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(buildBeacon(kApA, "NoClient", 1));   // index 0 — beacon only, default (equal) RSSI.
+    sniffer.deliver(buildBeacon(kApB, "HasClient", 6));  // index 1 — equal RSSI, but a client is seen below.
+    sniffer.deliver(buildDataFrame(kApB, kClient, /*fromAp=*/false));  // a station exchanges data with kApB.
+    engine.tick(30);  // discovery ends -> quiesce toward capture.
+    TEST_ASSERT_EQUAL_UINT32(1, registry.clientCount(1));  // the client was counted on kApB (index 1).
+
+    const std::vector<std::array<uint8_t, 6>> order = recordCaptureAttemptOrder(engine, 35, 2);
+    TEST_ASSERT_EQUAL_UINT32(2, order.size());
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApB, order[0].data(), 6);  // the client AP first (boosted).
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApA, order[1].data(), 6);  // the beacon-only AP next, still attempted.
+}
+
+void test_pmf_required_ap_is_deprioritised_only_when_deauth_is_the_sole_lever(void) {
+    // Scenario D (PMF deauth-only demote): two APs of equal signal; kApA (idx0) is PMF-Required, kApB (idx1)
+    // is not. With deauth the sole armed lever, kApA is demoted -20 and attempted after kApB, inverting
+    // discovery order. With solicit also armed the demote is withheld (the PMKID solicit is PMF-exempt), so
+    // the order reverts to discovery (kApA first). Fail-before: discovery order regardless of PMF.
+    {
+        FakeRadioSniffer sniffer;
+        RecordingObserver observer;
+        ApRegistry registry;
+        HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig());
+        engine.setDeauthArmed(true);  // deauth is the only lever: the demote applies.
+
+        TEST_ASSERT_TRUE(engine.begin(0));
+        sniffer.deliver(withRsnPmf(buildBeacon(kApA, "Pmf", 1), RsnPmf::Required));  // idx0 — PMF-Required.
+        sniffer.deliver(buildBeacon(kApB, "Plain", 6));                               // idx1 — not PMF.
+        engine.tick(30);
+
+        const std::vector<std::array<uint8_t, 6>> order = recordCaptureAttemptOrder(engine, 35, 2);
+        TEST_ASSERT_EQUAL_UINT32(2, order.size());
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(kApB, order[0].data(), 6);  // non-PMF first (PMF AP demoted).
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(kApA, order[1].data(), 6);  // PMF AP still attempted, just later.
+    }
+    {
+        FakeRadioSniffer sniffer;
+        RecordingObserver observer;
+        ApRegistry registry;
+        HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig());
+        engine.setDeauthArmed(true);
+        engine.setSolicitArmed(true);  // solicit armed too: the PMF demote is withheld (PMF-exempt path).
+
+        TEST_ASSERT_TRUE(engine.begin(0));
+        sniffer.deliver(withRsnPmf(buildBeacon(kApA, "Pmf", 1), RsnPmf::Required));  // idx0 — PMF-Required.
+        sniffer.deliver(buildBeacon(kApB, "Plain", 6));                               // idx1 — not PMF.
+        engine.tick(30);
+
+        const std::vector<std::array<uint8_t, 6>> order = recordCaptureAttemptOrder(engine, 35, 2);
+        TEST_ASSERT_EQUAL_UINT32(2, order.size());
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(kApA, order[0].data(), 6);  // no demote: discovery order restored.
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(kApB, order[1].data(), 6);
+    }
+}
+
+// --- Exponential backoff (slice-0131 Scenarios E-G; ADR-0130 #54) -----------------------------------
 
 struct CycleAp {
     const uint8_t* bssid;
@@ -921,6 +987,7 @@ static bool orderContains(const std::vector<std::array<uint8_t, 6>>& order, cons
 // delivering a wpa-sec-valid handshake for any attempted target whose bssid is in `productive` (the rest
 // time out empty). Returns the bssids that entered Capturing this cycle, in attempt order. Precondition: the
 // engine is Discovering with its window based at *now; postcondition: the same, ready for the next cycle.
+// The caller advances `now` by a cooldown span between calls to cross (or stay inside) an AP's backoff.
 static std::vector<std::array<uint8_t, 6>> runCycle(HuntEngine& engine, FakeRadioSniffer& sniffer,
                                                     uint32_t& now, const std::vector<CycleAp>& present,
                                                     const std::vector<const uint8_t*>& productive) {
@@ -958,10 +1025,11 @@ static std::vector<std::array<uint8_t, 6>> runCycle(HuntEngine& engine, FakeRadi
     return attempted;
 }
 
-void test_never_capturing_ap_is_backed_off_after_the_threshold(void) {
-    // Scenario A: kApA beacons every cycle but never completes a handshake; kApB always does. After
-    // kBackoffMissThreshold empty windows kApA is skipped in target selection (its windows reclaimed) while
-    // kApB is still attempted every cycle. Fail-before: without the backoff skip kApA is attempted forever.
+void test_an_empty_window_suppresses_the_ap_until_its_cooldown_expires(void) {
+    // Scenario E: kApA never captures, kApB always does. One empty window puts kApA in cooldown, so the very
+    // next cycle (no time passed beyond the cycle itself, well under the 60 s base cooldown) skips it; kApB
+    // is still attempted. Once the base cooldown has elapsed kApA is re-attempted. Fail-before: without the
+    // cooldown kApA is attempted every cycle forever.
     FakeRadioSniffer sniffer;
     RecordingObserver observer;
     ApRegistry registry;
@@ -972,22 +1040,24 @@ void test_never_capturing_ap_is_backed_off_after_the_threshold(void) {
     const std::vector<const uint8_t*> onlyB = {kApB};
     uint32_t now = 0;
 
-    // The threshold cycles: kApA is attempted (and misses) each time, kApB captured each time.
-    for (uint16_t c = 0; c < kBackoffMissThreshold; ++c) {
-        const auto order = runCycle(engine, sniffer, now, present, onlyB);
-        TEST_ASSERT_TRUE(orderContains(order, kApA));  // still attempted while below the threshold.
-        TEST_ASSERT_TRUE(orderContains(order, kApB));
-    }
-    // The next cycle: kApA has hit the threshold, so it is now skipped; kApB is still attempted.
-    const auto afterBackoff = runCycle(engine, sniffer, now, present, onlyB);
-    TEST_ASSERT_FALSE(orderContains(afterBackoff, kApA));  // backed off — its window is reclaimed.
-    TEST_ASSERT_TRUE(orderContains(afterBackoff, kApB));
+    const auto first = runCycle(engine, sniffer, now, present, onlyB);  // kApA misses -> cooldown set.
+    TEST_ASSERT_TRUE(orderContains(first, kApA));  // attempted this cycle (its one window, then suppressed).
+    TEST_ASSERT_TRUE(orderContains(first, kApB));
+
+    const auto suppressed = runCycle(engine, sniffer, now, present, onlyB);  // < 60 s later: still cooling.
+    TEST_ASSERT_FALSE(orderContains(suppressed, kApA));  // suppressed by the cooldown.
+    TEST_ASSERT_TRUE(orderContains(suppressed, kApB));
+
+    now += kBaseCooldownMs + 1000;  // cross the base cooldown.
+    const auto reeligible = runCycle(engine, sniffer, now, present, onlyB);
+    TEST_ASSERT_TRUE(orderContains(reeligible, kApA));  // cooldown expired -> re-attempted.
 }
 
-void test_backed_off_ap_is_reattempted_after_the_cadence(void) {
-    // Scenario B (deprioritise for a cadence, never permanently skip): once kApA is backed off it is skipped
-    // for the cadence, then attempted again; the still-empty retry re-suppresses it (one window per cadence).
-    // Fail-before: a permanent skip would never re-attempt kApA.
+void test_the_cooldown_doubles_with_each_consecutive_miss(void) {
+    // Scenario E (the exponential half): after a first miss the base cooldown (60 s) re-eligibles kApA; a
+    // second consecutive miss doubles it to 120 s, so crossing only another 60 s is NOT enough — kApA stays
+    // suppressed until the full doubled span elapses. Fail-before (a fixed cooldown): a second 60 s jump
+    // would re-attempt it.
     FakeRadioSniffer sniffer;
     RecordingObserver observer;
     ApRegistry registry;
@@ -998,26 +1068,25 @@ void test_backed_off_ap_is_reattempted_after_the_cadence(void) {
     const std::vector<const uint8_t*> onlyB = {kApB};
     uint32_t now = 0;
 
-    // Drive kApA into backoff: its horizon is set on the threshold-th miss cycle.
-    for (uint16_t c = 0; c < kBackoffMissThreshold; ++c) runCycle(engine, sniffer, now, present, onlyB);
+    runCycle(engine, sniffer, now, present, onlyB);  // miss 1 -> cooldown 60 s.
+    now += kBaseCooldownMs + 1000;                   // cross 60 s.
+    const auto secondMiss = runCycle(engine, sniffer, now, present, onlyB);  // miss 2 -> cooldown 120 s.
+    TEST_ASSERT_TRUE(orderContains(secondMiss, kApA));  // re-attempted after the first (60 s) cooldown.
 
-    // Suppressed for the next (kBackoffCadenceCycles - 1) cycles ...
-    for (uint32_t c = 0; c < kBackoffCadenceCycles - 1; ++c) {
-        const auto order = runCycle(engine, sniffer, now, present, onlyB);
-        TEST_ASSERT_FALSE(orderContains(order, kApA));
-    }
-    // ... re-attempted on the cadence boundary (the single retry window) ...
-    const auto retry = runCycle(engine, sniffer, now, present, onlyB);
-    TEST_ASSERT_TRUE(orderContains(retry, kApA));
-    // ... and, the retry being empty too, suppressed again the very next cycle (one window per cadence).
-    const auto reSuppressed = runCycle(engine, sniffer, now, present, onlyB);
-    TEST_ASSERT_FALSE(orderContains(reSuppressed, kApA));
+    now += kBaseCooldownMs + 1000;  // only ~60 s: less than the doubled 120 s cooldown.
+    const auto stillCooling = runCycle(engine, sniffer, now, present, onlyB);
+    TEST_ASSERT_FALSE(orderContains(stillCooling, kApA));  // the doubling holds it suppressed.
+
+    now += kBaseCooldownMs;  // the rest of the 120 s span.
+    const auto afterDoubled = runCycle(engine, sniffer, now, present, onlyB);
+    TEST_ASSERT_TRUE(orderContains(afterDoubled, kApA));  // re-attempted once the doubled cooldown elapses.
 }
 
-void test_capture_clears_the_backoff_miss_count(void) {
-    // Scenario C: kApA accrues misses below the threshold, then captures — which resets its count, so it
-    // takes a fresh full threshold of misses to back off again (it is never backed off within this run).
-    // Fail-before: without the capture-clear the pre-capture misses persist and kApA backs off early.
+void test_a_capture_clears_the_cooldown_and_resets_the_escalation(void) {
+    // Scenario F: kApA misses twice (cooldown escalates to 120 s), then on its re-attempt it captures — which
+    // clears its memory (attempts 0, no cooldown). The next cycle attempts it immediately (no cooldown), and
+    // a fresh miss uses the BASE 60 s again, not the escalated span. Fail-before: without the capture-clear
+    // the escalation persists and a 60 s jump would not re-eligible it after the post-capture miss.
     FakeRadioSniffer sniffer;
     RecordingObserver observer;
     ApRegistry registry;
@@ -1025,27 +1094,28 @@ void test_capture_clears_the_backoff_miss_count(void) {
     TEST_ASSERT_TRUE(engine.begin(0));
 
     const std::vector<CycleAp> present = {{kApA, 1}, {kApB, 6}};
+    const std::vector<const uint8_t*> onlyB = {kApB};
     const std::vector<const uint8_t*> bothProductive = {kApA, kApB};
-    const std::vector<const uint8_t*> onlyB = {kApB};
     uint32_t now = 0;
 
-    // Two empty windows for kApA (misses -> 2, one below the threshold of 3) ...
-    runCycle(engine, sniffer, now, present, onlyB);
-    runCycle(engine, sniffer, now, present, onlyB);
-    // ... then a capture, which resets kApA's miss count to zero ...
-    const auto captured = runCycle(engine, sniffer, now, present, bothProductive);
-    TEST_ASSERT_TRUE(orderContains(captured, kApA));
-    // ... so two more empty windows (misses -> 2 again, not 4) still leave it below the threshold: kApA is
-    // attempted on the cycle where, without the reset, it would already be backed off.
-    runCycle(engine, sniffer, now, present, onlyB);
-    const auto stillAttempted = runCycle(engine, sniffer, now, present, onlyB);
-    TEST_ASSERT_TRUE(orderContains(stillAttempted, kApA));
+    runCycle(engine, sniffer, now, present, onlyB);  // miss 1 -> 60 s.
+    now += kBaseCooldownMs + 1000;
+    runCycle(engine, sniffer, now, present, onlyB);  // miss 2 -> 120 s.
+    now += 2 * kBaseCooldownMs + 1000;               // cross the 120 s.
+    const auto capturedCycle = runCycle(engine, sniffer, now, present, bothProductive);  // kApA captures -> cleared.
+    TEST_ASSERT_TRUE(orderContains(capturedCycle, kApA));
+
+    const auto immediatelyAttempted = runCycle(engine, sniffer, now, present, onlyB);  // no time jump.
+    TEST_ASSERT_TRUE(orderContains(immediatelyAttempted, kApA));  // cleared cooldown -> attempted at once (then misses).
+
+    now += kBaseCooldownMs + 1000;  // one base span: enough only if the escalation reset to 60 s.
+    const auto afterBaseAgain = runCycle(engine, sniffer, now, present, onlyB);
+    TEST_ASSERT_TRUE(orderContains(afterBaseAgain, kApA));  // base cooldown again, so re-attempted (escalation reset).
 }
 
-void test_productive_hunt_is_never_backed_off(void) {
-    // Scenario D (gated on misses): APs that capture within the threshold are never backed off — the pre-ADR
-    // target sequence holds. Both APs capture every cycle and both stay attempted well past the
-    // threshold+cadence span. Proves backoff is miss-driven, never an over-eager filter.
+void test_a_productive_hunt_is_never_backed_off(void) {
+    // Both APs capture every cycle, so neither ever accrues a miss or a cooldown; both stay attempted across
+    // many cycles. Proves the backoff is miss-driven, never an over-eager filter.
     FakeRadioSniffer sniffer;
     RecordingObserver observer;
     ApRegistry registry;
@@ -1056,17 +1126,16 @@ void test_productive_hunt_is_never_backed_off(void) {
     const std::vector<const uint8_t*> both = {kApA, kApB};
     uint32_t now = 0;
 
-    const uint32_t cycles = kBackoffMissThreshold + kBackoffCadenceCycles + 2;
-    for (uint32_t c = 0; c < cycles; ++c) {
+    for (uint32_t c = 0; c < 8; ++c) {
         const auto order = runCycle(engine, sniffer, now, present, both);
         TEST_ASSERT_TRUE(orderContains(order, kApA));
         TEST_ASSERT_TRUE(orderContains(order, kApB));
     }
 }
 
-void test_all_backed_off_degrades_to_rediscovery_not_a_spin(void) {
-    // Scenario D fall-through: once every discovered AP is backed off, the selection loop exhausts both floor
-    // passes and falls through to a fresh discovery sweep — never a busy-loop, never a capture.
+void test_all_suppressed_degrades_to_rediscovery_not_a_spin(void) {
+    // Scenario G: once every discovered AP is in cooldown, selection finds no candidate and falls through to
+    // a fresh discovery sweep — never a busy-loop, never a capture.
     FakeRadioSniffer sniffer;
     RecordingObserver observer;
     ApRegistry registry;
@@ -1077,14 +1146,11 @@ void test_all_backed_off_degrades_to_rediscovery_not_a_spin(void) {
     const std::vector<const uint8_t*> none = {};
     uint32_t now = 0;
 
-    // Both APs never capture: after the threshold both are backed off.
-    for (uint16_t c = 0; c < kBackoffMissThreshold; ++c) {
-        const auto order = runCycle(engine, sniffer, now, present, none);
-        TEST_ASSERT_EQUAL_UINT32(2, order.size());  // both still attempted while below the threshold.
-    }
-    // The next cycle: both backed off -> selection skips all -> re-discovery, no capture, no spin.
-    const auto afterBackoff = runCycle(engine, sniffer, now, present, none);
-    TEST_ASSERT_EQUAL_UINT32(0, afterBackoff.size());  // nothing attempted.
+    const auto firstCycle = runCycle(engine, sniffer, now, present, none);  // both miss -> both cooldown.
+    TEST_ASSERT_EQUAL_UINT32(2, firstCycle.size());  // both attempted this cycle (their one window each).
+
+    const auto afterAllCooling = runCycle(engine, sniffer, now, present, none);  // < 60 s later: both cooling.
+    TEST_ASSERT_EQUAL_UINT32(0, afterAllCooling.size());  // nothing attempted.
     TEST_ASSERT_EQUAL_UINT32(0, observer.captured.size());
     TEST_ASSERT_EQUAL(static_cast<int>(HuntEngine::Phase::Discovering), static_cast<int>(engine.phase()));
 }
@@ -1094,8 +1160,8 @@ void test_all_backed_off_degrades_to_rediscovery_not_a_spin(void) {
 void test_pmkid_m1_ends_the_window_reports_once_and_advances(void) {
     // A clientless-PMKID M1 (beacon + an M1 carrying a PMKID KDE, no M2) is a terminal capture (ADR-0110
     // #1): the window ends, the handshake is reported once through the observer, and the engine advances —
-    // via the same ReportThenAdvance resume a 4-way takes, which also clears the AP's backoff miss count
-    // (ADR-0070 #32), so DoD scenario 3's backoff-clear follows by construction. Fail-before: without the
+    // via the same ReportThenAdvance resume a 4-way takes, which also clears the AP's backoff memory
+    // (ADR-0130 #54), so the backoff-clear follows by construction. Fail-before: without the
     // isPmkidValid terminal the window runs to timeout (AdvanceNoReport) and reports nothing.
     FakeRadioSniffer sniffer;
     RecordingObserver observer;
@@ -1357,14 +1423,16 @@ int main(int, char**) {
     RUN_TEST(test_submitted_ap_is_never_targeted_but_unsubmitted_one_is);
     RUN_TEST(test_submitted_lookup_wired_but_empty_targets_every_ap);
     RUN_TEST(test_all_submitted_degrades_to_rediscovery_not_a_spin);
-    RUN_TEST(test_strong_ap_is_attempted_before_a_weaker_one);
-    RUN_TEST(test_weak_ap_is_still_captured_when_nothing_stronger_remains);
-    RUN_TEST(test_discovery_order_is_kept_within_a_partition_no_rssi_sort);
-    RUN_TEST(test_never_capturing_ap_is_backed_off_after_the_threshold);
-    RUN_TEST(test_backed_off_ap_is_reattempted_after_the_cadence);
-    RUN_TEST(test_capture_clears_the_backoff_miss_count);
-    RUN_TEST(test_productive_hunt_is_never_backed_off);
-    RUN_TEST(test_all_backed_off_degrades_to_rediscovery_not_a_spin);
+    RUN_TEST(test_stronger_ap_is_attempted_before_a_weaker_one);
+    RUN_TEST(test_a_lone_weak_ap_is_still_captured_deprioritise_never_skip);
+    RUN_TEST(test_targets_are_rssi_ordered_strongest_first);
+    RUN_TEST(test_client_observed_ap_is_attempted_before_a_beacon_only_ap_of_equal_signal);
+    RUN_TEST(test_pmf_required_ap_is_deprioritised_only_when_deauth_is_the_sole_lever);
+    RUN_TEST(test_an_empty_window_suppresses_the_ap_until_its_cooldown_expires);
+    RUN_TEST(test_the_cooldown_doubles_with_each_consecutive_miss);
+    RUN_TEST(test_a_capture_clears_the_cooldown_and_resets_the_escalation);
+    RUN_TEST(test_a_productive_hunt_is_never_backed_off);
+    RUN_TEST(test_all_suppressed_degrades_to_rediscovery_not_a_spin);
     RUN_TEST(test_pmkid_m1_ends_the_window_reports_once_and_advances);
     RUN_TEST(test_solicit_armed_engine_sends_auth_then_assoc_on_cadence);
     RUN_TEST(test_solicit_stops_on_pmkid_capture);

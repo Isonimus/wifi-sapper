@@ -75,143 +75,150 @@ void HuntEngine::doEnterDiscovering(uint32_t nowMs) {
 
 void HuntEngine::doStartCapturing(uint32_t nowMs) {
     // Reached only with the router aimed away (from a quiesce), so retargeting the collector is safe.
-    // RSSI floor (ADR-0068 #31): two passes over the enumeration in discovery order. Pass 1
-    // (belowFloorPass_ == false) attempts only APs at or above kRssiFloor; when it exhausts, we flip to
-    // pass 2 and re-walk from the top attempting only the below-floor tail. Deprioritise, never skip — the
-    // weak partition is still attempted when nothing stronger remains, so no targetable handshake is
-    // forfeited (ADR-0068 decision 4). Discovery order is preserved within each partition — no RSSI sort
-    // (decision 5): the field run's strongest band was client-less, so sorting strongest-first would
-    // attack dead airtime; a binary floor treats every in-partition AP equally.
+    // Composite-score selection (ADR-0130 #54, superseding the ADR-0068 binary floor): among the APs not
+    // yet attempted this cycle, not hard-filtered, and not in cooldown, pick the maximum-scoring one; on a
+    // rejected channel mark it attempted and pick the next best. Deprioritise, never skip (ADR-0068's
+    // retained principle): every eligible, uncooled AP is attempted exactly once per cycle regardless of
+    // score — the score only orders which goes first — so no targetable handshake is forfeited. The
+    // cooldown is the sole skip and it always expires (ADR-0070's retained bounded-re-attempt principle).
     for (;;) {
-        while (targetIndex_ < targetCount_) {
-            const DiscoveredAp& target = registry_.at(targetIndex_);
-            // Not this pass's partition — skip now, attempt on the other pass (the floor's whole point).
-            if ((target.rssi < kRssiFloor) != belowFloorPass_) {
-                ++targetIndex_;
-                continue;
+        int bestIndex = -1;
+        int16_t bestScore = 0;
+        for (size_t i = 0; i < targetCount_; ++i) {
+            if (attemptedThisCycle_[i]) continue;  // this AP already had its turn this enumeration cycle.
+            const DiscoveredAp& ap = registry_.at(i);
+            // Hard pre-filters, orthogonal to the score (ADR-0130): each is a correctness skip removing the
+            // candidate outright, never a score term. An open BSS has no WPA 4-way (ADR-0063 #29); a
+            // cracked (gate B, ADR-0061 #28) or submitted (gate C, ADR-0065 #30) one is done. Gates B/C
+            // are off by default (unset lookup = target every AP).
+            if (ap.isOpen) continue;
+            if (crackedLookup_ != nullptr && crackedLookup_->isCracked(ap.bssid)) continue;
+            if (submittedLookup_ != nullptr && submittedLookup_->isSubmitted(ap.bssid)) continue;
+            // Exponential-backoff cooldown (ADR-0130 #54): a repeatedly-empty AP is hard-skipped until its
+            // widening cooldown expires. The one skip, always bounded (<= kMaxCooldownMs), so the AP is
+            // always re-attempted — never a permanent forfeit.
+            if (cooldownActive(ap.bssid, nowMs)) continue;
+            // Read the client signal fresh from this sweep's registry count (ADR-0128), not a latch: the
+            // Sapper accumulates observed clients during the discovery sweep itself, so the count is in hand
+            // at selection with no prior-window carry (ADR-0130 divergence from the sibling's lock-time latch).
+            const TargetScoreInputs in{
+                ap.rssi,
+                registry_.clientCount(i) > 0,
+                ap.pmfRequired,
+                deauthArmed_,
+                solicitArmed_,
+                priorFailures(ap.bssid),
+            };
+            const int16_t s = scoreTarget(in);
+            if (bestIndex < 0 || s > bestScore) {
+                bestIndex = static_cast<int>(i);
+                bestScore = s;
             }
-            // Skip an open network (ADR-0063 #29): an unencrypted BSS has no WPA 4-way handshake to
-            // capture, so tuning to it only wastes a capture window (and deauth airtime). Always on — an
-            // intrinsic beacon property, not the opt-in external state gate B consults below.
-            if (target.isOpen) {
-                ++targetIndex_;
-                continue;
-            }
-            // Gate B (ADR-0061 #28): a BSSID wpa-sec already cracked is skipped like a channel-rejected
-            // one — never tuned to, captured, or (never being capturingBssid()) deauthed. Off by default.
-            if (crackedLookup_ != nullptr && crackedLookup_->isCracked(target.bssid)) {
-                ++targetIndex_;
-                continue;
-            }
-            // Gate C (ADR-0065 #30): a BSSID we have already landed a valid handshake for at wpa-sec is
-            // skipped too — the general form of gate B (submitted ⊇ cracked), so we stop spending capture
-            // windows and deauth on it while it waits to be cracked, not just after. Complements gate B
-            // (the cracked floor stays authoritative even if this local set is lost); off by default.
-            if (submittedLookup_ != nullptr && submittedLookup_->isSubmitted(target.bssid)) {
-                ++targetIndex_;
-                continue;
-            }
-            // Never-captured-AP backoff (ADR-0070 #32): an AP that yielded no handshake in
-            // kBackoffMissThreshold consecutive windows is skipped for a cadence — reclaiming the windows a
-            // strong client-less/PMF AP spends every cycle, which the RSSI floor cannot (#31: such an AP is
-            // in the first-attempted partition). Deprioritise for a cadence, never permanently skip: the
-            // suppression lifts after kBackoffCadenceCycles cycles, then the AP is retried.
-            if (isBackedOff(target.bssid)) {
-                ++targetIndex_;
-                continue;
-            }
-            if (retuneTo(target.channel)) {
-                collector_.retarget(target.bssid, target.channel);
-                // The solicit assoc needs the target SSID; the collector carries it only once a beacon is
-                // heard, so copy it from the discovered AP now (app task, under the §4 #11 settle). A
-                // hidden network (empty SSID) solicits with an empty SSID element and the AP will not
-                // answer: fail-toward-nothing, and a hidden PMKID has no ESSID for the WPA*01 line anyway.
-                std::strncpy(capturingSsid_, target.ssid, sizeof(capturingSsid_) - 1);
-                capturingSsid_[sizeof(capturingSsid_) - 1] = '\0';
-                capturingRssi_ = target.rssi;  // discovery RSSI for the HUD signal bucket (ADR-0116 #5); app task.
-                capturingPmfRequired_ = target.pmfRequired;  // suppress deauth on a PMF-Required AP (ADR-0126); app task.
-                activeSink_.store(&handshakeConsumer_, std::memory_order_release);
-                phase_ = Phase::Capturing;
-                phaseDeadlineMs_ = nowMs + config_.captureWindowMs;
-                deauthDueMs_ = nowMs;   // armed: fire the first deauth burst on the first Capturing tick.
-                solicitDueMs_ = nowMs;  // armed: fire the first solicit auth on the first Capturing tick.
-                solicitAssocPending_ = false;  // no assoc half-way through a burst across a retarget.
-                return;
-            }
-            ++targetIndex_;  // radio rejected this target's channel — skip it, never capture off-channel.
         }
-        // This partition is exhausted. On the strong pass, drop to the below-floor one and re-walk from the
-        // top; on the weak pass, the whole enumeration is spent — sweep afresh (ADR-0068 #31).
-        if (!belowFloorPass_) {
-            belowFloorPass_ = true;
-            targetIndex_ = 0;
-            continue;
+        if (bestIndex < 0) break;  // no eligible, uncooled, un-attempted candidate remains this cycle.
+        const size_t chosen = static_cast<size_t>(bestIndex);
+        attemptedThisCycle_[chosen] = true;  // this cycle's turn is spent whether or not the radio accepts it.
+        const DiscoveredAp& target = registry_.at(chosen);
+        if (retuneTo(target.channel)) {
+            collector_.retarget(target.bssid, target.channel);
+            // The solicit assoc needs the target SSID; the collector carries it only once a beacon is
+            // heard, so copy it from the discovered AP now (app task, under the §4 #11 settle). A hidden
+            // network (empty SSID) solicits with an empty SSID element and the AP will not answer:
+            // fail-toward-nothing, and a hidden PMKID has no ESSID for the WPA*01 line anyway.
+            std::strncpy(capturingSsid_, target.ssid, sizeof(capturingSsid_) - 1);
+            capturingSsid_[sizeof(capturingSsid_) - 1] = '\0';
+            capturingRssi_ = target.rssi;  // discovery RSSI for the HUD signal bucket (ADR-0116 #5); app task.
+            capturingPmfRequired_ = target.pmfRequired;  // suppress deauth on a PMF-Required AP (ADR-0126); app task.
+            activeSink_.store(&handshakeConsumer_, std::memory_order_release);
+            phase_ = Phase::Capturing;
+            phaseDeadlineMs_ = nowMs + config_.captureWindowMs;
+            deauthDueMs_ = nowMs;   // armed: fire the first deauth burst on the first Capturing tick.
+            solicitDueMs_ = nowMs;  // armed: fire the first solicit auth on the first Capturing tick.
+            solicitAssocPending_ = false;  // no assoc half-way through a burst across a retarget.
+            return;
         }
-        break;
+        // Radio rejected this target's channel — never capture off-channel; it is marked attempted, so loop
+        // on to the next-best candidate.
     }
-    doEnterDiscovering(nowMs);  // no capturable target remained in either partition; sweep afresh.
+    doEnterDiscovering(nowMs);  // no capturable target remained; sweep afresh (never a spin).
 }
 
 void HuntEngine::advanceTarget(uint32_t nowMs) {
-    // Always re-enter doStartCapturing: it owns partition exhaustion (flip to the below-floor pass, or
-    // re-discover when both are spent — ADR-0068 #31). Short-circuiting to doEnterDiscovering here, as this
-    // did before the floor, would skip the weak partition whenever the last strong target was the one just
-    // captured — forfeiting handshakes the "deprioritise, never skip" rule promises to still attempt.
-    ++targetIndex_;
+    // Re-enter selection: doStartCapturing owns cycle exhaustion (re-discover when nothing targetable
+    // remains, ADR-0130 #54). The just-finished target is already marked attemptedThisCycle_ (the fairness
+    // guard), so it is not re-selected this cycle; its outcome was recorded before this call.
     doStartCapturing(nowMs);
 }
 
-int HuntEngine::indexOfBackoff(const uint8_t* bssid) const {
-    for (size_t i = 0; i < backoffCount_; ++i) {
-        if (std::memcmp(backoff_[i].bssid, bssid, 6) == 0) return static_cast<int>(i);
+int HuntEngine::indexOfMemory(const uint8_t* bssid) const {
+    for (size_t i = 0; i < memoryCount_; ++i) {
+        if (std::memcmp(memory_[i].bssid, bssid, 6) == 0) return static_cast<int>(i);
     }
     return -1;
 }
 
-bool HuntEngine::isBackedOff(const uint8_t* bssid) const {
-    const int idx = indexOfBackoff(bssid);
-    return idx >= 0 && backoff_[idx].backoffUntilCycle > cycleCounter_;
+bool HuntEngine::cooldownActive(const uint8_t* bssid, uint32_t nowMs) const {
+    const int idx = indexOfMemory(bssid);
+    if (idx < 0) return false;
+    const uint32_t until = memory_[idx].nextEligibleMs;
+    if (until == 0) return false;  // 0 = eligible (never set, or cleared by a capture).
+    // Still cooling while nowMs has not reached the horizon. The shared wrap-safe `reached()` is correct
+    // here because the cooldown is bounded (<= kMaxCooldownMs, far below the uint32 half-period); reuse it
+    // rather than re-deriving the signed-difference test (core/deadline.h is the one implementation).
+    return !reached(nowMs, until);
 }
 
-int HuntEngine::insertBackoff(const uint8_t* bssid) {
+uint8_t HuntEngine::priorFailures(const uint8_t* bssid) const {
+    const int idx = indexOfMemory(bssid);
+    return idx < 0 ? 0 : memory_[static_cast<size_t>(idx)].attempts;
+}
+
+int HuntEngine::insertMemory(const uint8_t* bssid) {
     size_t slot;
-    if (backoffCount_ < kMaxBackoffEntries) {
-        slot = backoffCount_++;
+    if (memoryCount_ < kMaxTargetMemoryEntries) {
+        slot = memoryCount_++;
     } else {
-        // Table full: evict the least-penalised entry — the smallest suppression horizon, so a
-        // capture-cleared (horizon 0) or already-expired slot goes before an actively-backed-off one.
+        // Table full: evict the soonest-eligible entry — the smallest nextEligibleMs, so a capture-cleared
+        // (0) or already-expired slot goes before an actively-cooling one. Fail toward attempting: dropping
+        // a memory only re-attempts the AP fresh, never misses a capture (best-effort across a millis wrap).
         slot = 0;
-        for (size_t i = 1; i < backoffCount_; ++i) {
-            if (backoff_[i].backoffUntilCycle < backoff_[slot].backoffUntilCycle) slot = i;
+        for (size_t i = 1; i < memoryCount_; ++i) {
+            if (memory_[i].nextEligibleMs < memory_[slot].nextEligibleMs) slot = i;
         }
     }
-    BackoffEntry& entry = backoff_[slot];
+    TargetMemory& entry = memory_[slot];
     std::memcpy(entry.bssid, bssid, 6);
-    entry.consecutiveMisses = 0;
-    entry.backoffUntilCycle = 0;
+    entry.attempts = 0;
+    entry.nextEligibleMs = 0;
     return static_cast<int>(slot);
 }
 
-void HuntEngine::registerCaptureOutcome(const uint8_t* bssid, bool captured) {
-    int idx = indexOfBackoff(bssid);
+void HuntEngine::registerCaptureOutcome(const uint8_t* bssid, bool captured, uint32_t nowMs) {
+    int idx = indexOfMemory(bssid);
     if (captured) {
-        // A productive AP: clear its history so it is treated as fully productive from here (ADR-0070 #2).
-        // The now-inert slot (horizon 0) stays — it is the first the eviction scan reclaims.
+        // A productive AP — a four-way OR a PMKID terminal (ADR-0110): clear its memory so it is treated as
+        // fully productive from here (ADR-0130 #54; the PMKID clear is the ADR-0128 constraint at the
+        // backoff gate). The now-inert slot (attempts 0, no cooldown) stays — first the eviction scan reclaims.
         if (idx >= 0) {
-            backoff_[idx].consecutiveMisses = 0;
-            backoff_[idx].backoffUntilCycle = 0;
+            memory_[static_cast<size_t>(idx)].attempts = 0;
+            memory_[static_cast<size_t>(idx)].nextEligibleMs = 0;
         }
         return;
     }
-    // An empty capture window. Track the AP (inserting, evicting the least-penalised slot if full), count
-    // the miss, and at the threshold suppress it for the cadence. The count resets only on a capture, so a
-    // still-empty retry after the cadence immediately re-crosses the threshold — one window per cadence.
-    if (idx < 0) idx = insertBackoff(bssid);
-    BackoffEntry& entry = backoff_[static_cast<size_t>(idx)];
-    if (entry.consecutiveMisses < UINT16_MAX) ++entry.consecutiveMisses;
-    if (entry.consecutiveMisses >= kBackoffMissThreshold) {
-        entry.backoffUntilCycle = cycleCounter_ + kBackoffCadenceCycles;
-    }
+    // An empty capture window. Track the AP (inserting, evicting the soonest-eligible slot if full), count
+    // the miss, and set the exponential cooldown: kBaseCooldownMs doubled per consecutive miss, the shift
+    // capped (kCooldownShiftCap) and the result clamped to kMaxCooldownMs.
+    if (idx < 0) idx = insertMemory(bssid);
+    TargetMemory& entry = memory_[static_cast<size_t>(idx)];
+    if (entry.attempts < UINT8_MAX) ++entry.attempts;
+    const uint32_t shift = entry.attempts >= 1 ? static_cast<uint32_t>(entry.attempts - 1) : 0u;
+    const uint32_t cappedShift = shift < kCooldownShiftCap ? shift : kCooldownShiftCap;
+    uint32_t cooldown = kBaseCooldownMs << cappedShift;
+    if (cooldown > kMaxCooldownMs) cooldown = kMaxCooldownMs;
+    entry.nextEligibleMs = nowMs + cooldown;
+    // nextEligibleMs == 0 is the "eligible" sentinel; if nowMs + cooldown wrapped exactly onto 0 (a millis
+    // edge), nudge to 1 so a real cooldown is never misread as cleared.
+    if (entry.nextEligibleMs == 0) entry.nextEligibleMs = 1;
 }
 
 void HuntEngine::tick(uint32_t nowMs) {
@@ -223,9 +230,9 @@ void HuntEngine::tick(uint32_t nowMs) {
             if (hopper_.tick(nowMs)) retuneTo(hopper_.currentChannel());
             if (reached(nowMs, phaseDeadlineMs_)) {
                 targetCount_ = registry_.count();  // snapshot; the table is append-only past here.
-                targetIndex_ = 0;
-                belowFloorPass_ = false;  // a new enumeration starts on the strong partition (ADR-0068 #31).
-                ++cycleCounter_;  // a new enumeration cycle: advances every AP's backoff horizon (ADR-0070 #32).
+                // A new enumeration cycle: clear the per-sweep attempt marks so every AP gets a fresh turn
+                // (ADR-0130 #54). The per-BSSID cooldowns in memory_ persist across cycles by design.
+                for (size_t i = 0; i < kMaxDiscoveredAps; ++i) attemptedThisCycle_[i] = false;
                 // Every phase change clears a sink, so it goes through one settle (ADR-0015 #4).
                 enterQuiesce(nowMs, targetCount_ == 0 ? Resume::Discovering : Resume::CaptureFromIndex);
             }
@@ -261,11 +268,11 @@ void HuntEngine::tick(uint32_t nowMs) {
                 case Resume::ReportThenAdvance:
                     // Safe read: the router is aimed away and settled, so no onFrame is mid-ingest.
                     observer_.onCaptureReady(collector_.handshake());
-                    registerCaptureOutcome(collector_.handshake().bssid, /*captured=*/true);  // rehabilitate (ADR-0070 #32).
+                    registerCaptureOutcome(collector_.handshake().bssid, /*captured=*/true, nowMs);  // rehabilitate (ADR-0130 #54).
                     advanceTarget(nowMs);
                     return;
                 case Resume::AdvanceNoReport:
-                    registerCaptureOutcome(collector_.handshake().bssid, /*captured=*/false);  // an empty window (ADR-0070 #32).
+                    registerCaptureOutcome(collector_.handshake().bssid, /*captured=*/false, nowMs);  // an empty window (ADR-0130 #54).
                     advanceTarget(nowMs);
                     return;
             }

@@ -2,10 +2,10 @@
 id: '0070'
 title: "Back off a never-captured AP for a cadence — the RSSI floor cannot reclaim strong client-less airtime"
 type: architecture
-status: accepted
+status: superseded
 date: 2026-10-01
 supersedes: []
-superseded_by: []
+superseded_by: ['0130']
 ---
 
 ## Context
