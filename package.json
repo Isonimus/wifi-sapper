@@ -29,6 +29,7 @@
     "verify:dim": "node scripts/0094-dim-verify.mjs",
     "verify:solicit": "node scripts/0113-solicit-verify.mjs",
     "verify:qosnull": "node scripts/0134-qos-null-verify.mjs",
+    "verify:btm": "node scripts/0136-btm-verify.mjs",
     "probe:rssi": "node scripts/0068-rssi-probe.mjs",
     "verify:serial-stimulus": "node scripts/0048-serial-stimulus-verify.mjs",
     "check:artifact-privacy": "node scripts/check-artifact-privacy.mjs",

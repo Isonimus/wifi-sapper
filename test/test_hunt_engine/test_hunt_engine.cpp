@@ -20,6 +20,7 @@
 #include "net/hunt_engine.h"
 #include "net/pmkid_solicit.h"  // kSolicitAuthFrameLen, defaultSolicitStaMac: assert the solicit frames.
 #include "net/qos_null.h"  // kQosNullFrameLen: assert the QoS-Null stimulation frames (ADR-0132).
+#include "net/btm.h"  // kBtmFrameLen: assert the BTM steering frames (ADR-0134).
 #include "net/submitted_lookup.h"
 
 #include "../support/fake_radio_sniffer.h"
@@ -71,6 +72,7 @@ static HuntConfig testConfig() {
     c.solicitInterFrameMs = 5;   // short auth->assoc gap so the two-phase burst is visible across ticks.
     c.qosNullIntervalMs = 15;    // short QoS-Null cadence so a burst-then-gap is visible within a window.
     c.qosNullBurstFrames = 4;    // small even burst so the per-burst frame count is easy to assert.
+    c.btmInitialDelayMs = 2;     // short BTM delay so the one-shot is reachable (and its delay testable) in a window.
     return c;
 }
 
@@ -1311,6 +1313,7 @@ void test_transmitter_present_but_unarmed_transmits_nothing(void) {
     TEST_ASSERT_EQUAL_UINT32(0, engine.deauthTxOk());
     TEST_ASSERT_EQUAL_UINT32(0, engine.solicitTxOk());
     TEST_ASSERT_EQUAL_UINT32(0, engine.qosNullTxOk());
+    TEST_ASSERT_EQUAL_UINT32(0, engine.btmTxOk());
 }
 
 void test_solicit_rejected_frames_count_as_fail(void) {
@@ -1498,6 +1501,128 @@ void test_qosnull_rejected_frames_count_as_fail(void) {
     TEST_ASSERT_EQUAL_UINT32(4, engine.qosNullTxFail());
 }
 
+// --- 802.11v BTM steering (slice-0135; ADR-0134) ---------------------------------------------------
+
+// Drive an armed engine to capturing kApA as a PMF-Required target (so the BTM injector's PMF gate is
+// satisfied). Returns with phase == Capturing at t=35; the BTM one-shot is due at 35 + btmInitialDelayMs.
+static void driveToCapturingPmfRequired(HuntEngine& engine, FakeRadioSniffer& sniffer) {
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(withRsnPmf(buildBeacon(kApA, "Modern", 1), RsnPmf::Required));
+    engine.tick(30);  // discovery ends -> quiesce toward capture.
+    engine.tick(35);  // settle elapsed -> capture kApA (PMF-Required); BTM due at 35 + 2 = 37.
+    TEST_ASSERT_EQUAL(static_cast<int>(HuntEngine::Phase::Capturing), static_cast<int>(engine.phase()));
+}
+
+void test_btm_fires_once_on_a_pmf_required_target_after_the_delay(void) {
+    // On a PMF-Required target, an armed BTM injector sends exactly one broadcast BTM Request once the
+    // initial delay has elapsed, and never a second for the lock (one-shot). Fail-before: no BTM injector.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig(), &tx);
+    engine.setBtmArmed(true);
+
+    driveToCapturingPmfRequired(engine, sniffer);
+    engine.tick(36);  // before the initial delay (due at 37) -> no BTM yet.
+    TEST_ASSERT_EQUAL_UINT32(0, engine.btmTxOk());
+    engine.tick(38);  // delay elapsed -> exactly one BTM Request.
+    TEST_ASSERT_EQUAL_UINT32(1, engine.btmTxOk());
+    TEST_ASSERT_EQUAL_UINT32(0, engine.btmTxFail());
+    TEST_ASSERT_EQUAL_UINT32(1, tx.count());
+
+    // The frame is a broadcast WNM Action: FC0=0xD0, DA=broadcast, SA=A3=BSSID, candidate=LAA-flipped BSSID.
+    const std::vector<uint8_t>& f = tx.frames[0];
+    TEST_ASSERT_EQUAL_UINT32(kBtmFrameLen, f.size());
+    TEST_ASSERT_EQUAL_UINT8(0xD0, f[0]);                     // management Action subtype.
+    const uint8_t broadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(broadcast, &f[4], 6);     // Addr1 (DA) = broadcast.
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApA, &f[10], 6);         // Addr2 (SA) = BSSID.
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(kApA, &f[16], 6);         // Addr3 = BSSID.
+    TEST_ASSERT_EQUAL_UINT8(0x0A, f[24]);                   // WNM category.
+    TEST_ASSERT_EQUAL_UINT8(0x07, f[25]);                   // BTM Request action.
+    const uint8_t candidate[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};  // kApA[0] ^ 0x02.
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(candidate, &f[33], 6);   // Neighbor Report candidate BSSID.
+    TEST_ASSERT_EQUAL_UINT8(1, f[44]);                     // channel = the target's channel (parked ch 1).
+
+    engine.tick(50);  // still within the capture window -> one-shot holds, no second frame.
+    TEST_ASSERT_EQUAL_UINT32(1, engine.btmTxOk());
+    TEST_ASSERT_EQUAL_UINT32(1, tx.count());
+}
+
+void test_btm_is_a_no_op_on_a_non_pmf_required_target(void) {
+    // BTM fires ONLY on a PMF-Required target (the inverse of deauth's suppression, ADR-0134): a PMF-Capable
+    // (MFPC-only) AP does not require PMF, so deauth/solicit already work there and BTM adds nothing.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig(), &tx);
+    engine.setBtmArmed(true);
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(withRsnPmf(buildBeacon(kApA, "Capable", 1), RsnPmf::Capable));
+    engine.tick(30);
+    engine.tick(35);  // capture kApA (PMF-Capable, not required).
+    engine.tick(38);  // past the BTM delay -> still nothing (not PMF-Required).
+    engine.tick(50);
+    TEST_ASSERT_EQUAL_UINT32(0, engine.btmTxOk());
+    TEST_ASSERT_EQUAL_UINT32(0, engine.btmTxFail());
+    TEST_ASSERT_EQUAL_UINT32(0, tx.count());
+}
+
+void test_btm_fires_on_a_clientless_pmf_required_target(void) {
+    // BTM is broadcast and client-independent (ADR-0134), unlike QoS-Null which no-ops clientless: a
+    // PMF-Required beacon-only target (no observed client) still gets one BTM Request. This is the clientless
+    // nudge the sibling split into a second slice; here it falls out of the one broadcast injector.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig(), &tx);
+    engine.setBtmArmed(true);
+
+    driveToCapturingPmfRequired(engine, sniffer);  // beacon only, no client data frame.
+    engine.tick(38);  // delay elapsed -> one BTM Request despite no observed client.
+    TEST_ASSERT_EQUAL_UINT32(1, engine.btmTxOk());
+    TEST_ASSERT_EQUAL_UINT32(1, tx.count());
+}
+
+void test_btm_disarmed_sends_nothing_on_a_pmf_required_target(void) {
+    // The arm gate specifically: a PMF-Required target where BTM WOULD fire if armed, but the arm is off, so
+    // nothing is transmitted (a transmitter present alone arms nothing, the §4 #16 refinement, ADR-0134).
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig(), &tx);  // BTM arm NOT set.
+
+    driveToCapturingPmfRequired(engine, sniffer);
+    engine.tick(38);
+    engine.tick(50);
+    TEST_ASSERT_EQUAL_UINT32(0, engine.btmTxOk());
+    TEST_ASSERT_EQUAL_UINT32(0, tx.count());
+}
+
+void test_btm_rejected_frame_counts_as_fail(void) {
+    // A refused BTM frame lands in btmTxFail, never silently vanishes or counts as success (§3). The one-shot
+    // latch is set before TX, so a refusal does not re-loop the injection.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    tx.nextResult = false;  // the radio refuses every frame.
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig(), &tx);
+    engine.setBtmArmed(true);
+
+    driveToCapturingPmfRequired(engine, sniffer);
+    engine.tick(38);  // one BTM attempted -> refused.
+    engine.tick(50);  // one-shot: no retry despite the failure.
+    TEST_ASSERT_EQUAL_UINT32(1, tx.count());
+    TEST_ASSERT_EQUAL_UINT32(0, engine.btmTxOk());
+    TEST_ASSERT_EQUAL_UINT32(1, engine.btmTxFail());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_discovers_then_captures_then_advances);
@@ -1551,5 +1676,10 @@ int main(int, char**) {
     RUN_TEST(test_qosnull_is_a_no_op_on_a_clientless_target);
     RUN_TEST(test_qosnull_still_fires_on_a_pmf_required_target_while_deauth_is_suppressed);
     RUN_TEST(test_qosnull_rejected_frames_count_as_fail);
+    RUN_TEST(test_btm_fires_once_on_a_pmf_required_target_after_the_delay);
+    RUN_TEST(test_btm_is_a_no_op_on_a_non_pmf_required_target);
+    RUN_TEST(test_btm_fires_on_a_clientless_pmf_required_target);
+    RUN_TEST(test_btm_disarmed_sends_nothing_on_a_pmf_required_target);
+    RUN_TEST(test_btm_rejected_frame_counts_as_fail);
     return UNITY_END();
 }

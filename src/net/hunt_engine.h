@@ -32,6 +32,7 @@
 #include "net/handshake_collector.h"
 #include "net/pmkid_solicit.h"  // buildAuthRequest/buildAssocRequest, for the solicit injector (ADR-0110).
 #include "net/qos_null.h"  // buildQosNullFrame, for the QoS-Null quiet-client stimulator (ADR-0132).
+#include "net/btm.h"  // buildBtmRequestFrame, for the 802.11v BTM steering injector (ADR-0134).
 #include "net/handshake_consumer.h"
 #include "net/hunt_snapshot.h"  // HuntPhase (aliased as Phase), HuntSnapshot, HuntSnapshotSource (ADR-0033).
 #include "net/radio_sniffer.h"
@@ -86,6 +87,11 @@ struct HuntConfig {
     /// small so the inline cost is sub-millisecond (the loop must not block, ADR-0093 #41). The sibling's
     /// 10 ms inter-frame spacing is dropped as it would require blocking; tuning deferred (LEDGER).
     uint8_t qosNullBurstFrames = 10;
+    /// Delay from a PMF-Required target's retarget before the one-shot BTM Request fires (ADR-0134): a
+    /// head start so passive capture and the solicit path get the first stretch of the window before the
+    /// BTM nudge, the Sapper analogue of the sibling's "first half" / "10 s" rule (adversary:slice-0155/
+    /// 0156). Half the capture window by default. Architecture-derived; tuning deferred (LEDGER).
+    uint32_t btmInitialDelayMs = 4000;
 };
 
 /// Exponential-backoff cooldown base (ADR-0130 #54): an AP's first empty capture window suppresses it in
@@ -127,13 +133,14 @@ public:
 
     /// @param transmitter Optional raw-TX seam (ADR-0029). A non-null transmitter means only that the
     ///        raw-TX path is *available*; it no longer alone arms anything (ADR-0110 #5, the §4 #16
-    ///        refinement). What is transmitted is gated by three independent default-off arms,
-    ///        setDeauthArmed / setSolicitArmed / setQosNullArmed: deauth needs a transmitter AND the deauth
-    ///        arm, solicit a transmitter AND the solicit arm, QoS-Null a transmitter AND the QoS-Null arm
-    ///        AND an observed client on the target (ADR-0132). `nullptr` (the default) is a purely passive
-    ///        hunt — the disarmed state a shipped appliance holds until the operator arms it (invariant
-    ///        #16). The engine still *builds* frames only through the pure `buildDeauthFrame`/
-    ///        `buildAuthRequest`/`buildAssocRequest`/`buildQosNullFrame`.
+    ///        refinement). What is transmitted is gated by four independent default-off arms,
+    ///        setDeauthArmed / setSolicitArmed / setQosNullArmed / setBtmArmed: deauth needs a transmitter
+    ///        AND the deauth arm, solicit a transmitter AND the solicit arm, QoS-Null a transmitter AND the
+    ///        QoS-Null arm AND an observed client on the target (ADR-0132), BTM a transmitter AND the BTM
+    ///        arm AND a PMF-Required target (ADR-0134). `nullptr` (the default) is a purely passive hunt:
+    ///        the disarmed state a shipped appliance holds until the operator arms it (invariant #16). The
+    ///        engine still *builds* frames only through the pure `buildDeauthFrame`/`buildAuthRequest`/
+    ///        `buildAssocRequest`/`buildQosNullFrame`/`buildBtmRequestFrame`.
     HuntEngine(RadioSniffer& sniffer, ApRegistry& registry, CaptureReadyObserver& observer,
                const uint8_t* channels, size_t channelCount, const HuntConfig& config = {},
                RawTransmitter* transmitter = nullptr);
@@ -179,6 +186,17 @@ public:
     /// value). App task only; frames are built only through the pure `buildQosNullFrame`.
     void setQosNullArmed(bool armed) { qosNullArmed_ = armed; }
 
+    /// Arm 802.11v BTM steering (ADR-0134): during Capturing against a PMF-Required target, inject one
+    /// broadcast BSS Transition Management Request naming a bogus candidate BSSID, so a client that honours
+    /// unprotected BTM against the spec roams off and reassociates to the real AP, issuing a four-way. Off
+    /// by default; takes effect only when a transmitter was injected AND the target is PMF-Required (the
+    /// inverse of deauth's suppression: on a non-PMF AP deauth/solicit already work, ADR-0126). The fourth
+    /// independent arm (§4 #16 refined to four flags); broadcast, so client-independent (unlike QoS-Null).
+    /// One frame per target lock, never a burst. Experimental: whether the frame survives PMF is unproven
+    /// (adversary:ADR-0153), the on-air question carried in the LEDGER. App task only; the frame is built
+    /// only through the pure `buildBtmRequestFrame`.
+    void setBtmArmed(bool armed) { btmArmed_ = armed; }
+
     /// Install the engine as the sniffer's consumer on the first hop channel and enter Discovering.
     /// Returns false (and stays Idle) if the sniffer could not enter promiscuous mode.
     bool begin(uint32_t nowMs);
@@ -212,6 +230,11 @@ public:
     /// and the target has an observed client.
     uint32_t qosNullTxOk() const { return qosNullTxOk_; }
     uint32_t qosNullTxFail() const { return qosNullTxFail_; }
+    /// Monotonic counts of BTM Request frames the raw-TX seam accepted / rejected (ADR-0134), for a surface
+    /// and the on-air verify. Both stay 0 unless the BTM arm is set, a transmitter is present, and a
+    /// PMF-Required target was captured (one BTM is sent per such lock).
+    uint32_t btmTxOk() const { return btmTxOk_; }
+    uint32_t btmTxFail() const { return btmTxFail_; }
 
     /// The live pull snapshot the HUD reads (ADR-0033, §4 #18): current phase, parked channel, discovered
     /// count, and the in-flight target's identity + which of Beacon/M1–M4 the collector holds. A
@@ -256,6 +279,18 @@ private:
     /// with @p pwrMgt and the running sequence number; tally the outcome into the QoS-Null counters. A build
     /// failure counts as a fail (§3).
     void transmitQosNullFrame(bool pwrMgt);
+    /// While Capturing against a PMF-Required target, BTM-armed, with a transmitter, inject exactly one
+    /// broadcast BTM Request once the initial delay has elapsed (ADR-0134): a client that honours it roams
+    /// off and reassociates to the real AP. Fires ONLY on a PMF-Required target (the inverse of deauth's
+    /// suppression) and is NOT gated on an observed client (broadcast, so client-independent). One-shot per
+    /// target lock (the latch is cleared at retarget), never a burst. A no-op when disarmed,
+    /// transmitter-less, the target is not PMF-Required, the delay has not elapsed, or it already fired this
+    /// lock. App task only (reached from tick()).
+    void maybeTransmitBtm(uint32_t nowMs);
+    /// Build (pure) and transmit one BTM Request at the current target, candidate = the target BSSID with
+    /// its locally-administered bit flipped; tally the outcome into the BTM counters. A build failure counts
+    /// as a fail (§3).
+    void transmitBtmFrame();
 
     /// Record how the capture window that just ended for @p bssid resolved, for the exponential backoff
     /// (ADR-0130 #54): @p captured true (a four-way OR a PMKID terminal) clears the AP's memory
@@ -283,6 +318,7 @@ private:
     bool deauthArmed_ = false;     // deauth transmits only with a transmitter AND this (ADR-0110 #5).
     bool solicitArmed_ = false;    // solicit transmits only with a transmitter AND this (ADR-0110 #5).
     bool qosNullArmed_ = false;    // QoS-Null transmits only with a transmitter, this, AND a client (ADR-0132).
+    bool btmArmed_ = false;        // BTM transmits only with a transmitter, this, AND a PMF-Required target (ADR-0134).
     const CrackedLookup* crackedLookup_ = nullptr;  // null = target every AP (gate B off; ADR-0061 #28).
     const SubmittedLookup* submittedLookup_ = nullptr;  // null = ignore submitted state (gate C off; ADR-0065 #30).
     HandshakeCollector collector_;         // owned; re-targeted across the round-robin.
@@ -314,6 +350,11 @@ private:
     uint16_t qosNullSeq_ = 0;          // running 802.11 sequence number across the QoS-Null stream.
     uint32_t qosNullTxOk_ = 0;         // QoS-Null frames the seam accepted.
     uint32_t qosNullTxFail_ = 0;       // QoS-Null frames the seam rejected (incl. build failures).
+    uint32_t btmDueMs_ = 0;            // when the one-shot BTM may fire (retarget + btmInitialDelayMs); wrap-safe.
+    bool btmInjectedThisTarget_ = false;  // one BTM per target lock; set after firing, cleared at retarget.
+    uint8_t btmDialogToken_ = 1;       // nonzero running BTM Request dialog token.
+    uint32_t btmTxOk_ = 0;             // BTM Request frames the seam accepted.
+    uint32_t btmTxFail_ = 0;           // BTM Request frames the seam rejected (incl. build failures).
 
     /// One tracked AP's score-and-backoff memory (ADR-0130 #54), the evolution of ADR-0070's backoff
     /// entry: the consecutive-miss count feeds both the exponential cooldown and the prior-failure score

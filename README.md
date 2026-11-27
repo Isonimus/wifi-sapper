@@ -100,14 +100,26 @@ portal** instead of trying to hunt (ADR-0006):
    has actually been observed, and like the others is **off by default** and spoofs a station, so the same
    rule applies: **arm it only where every network in radio range is one you own or are explicitly
    authorized to test.** Note it is **visible to intrusion-detection**, not a stealth technique.
-10. Optionally, **screen dimming** (ADR-0093), two idle delays in seconds on a board with a panel:
+10. Optionally, **Enable BTM steering (arm, experimental)** (ADR-0134): when checked, and only against an
+   AP that **requires** Protected Management Frames (where a deauth is useless), the hunt loop broadcasts
+   one spoofed 802.11v BSS Transition Management request per target naming a bogus AP to roam to, so a
+   client that honours it reconnects to the real AP and hands over a handshake. One frame per target (never
+   a burst), sent after a short delay so passive capture and PMKID solicitation go first, and it needs no
+   visible client (the request is broadcast). It is **experimental on purpose**: whether a spoofed,
+   unprotected transition request is actually honoured under PMF is unproven on real client stacks, so the
+   switch puts the frame on air (that part is verified) but whether any client roams is an open question
+   tracked for a field test, not a claim. The fourth independent arm beside deauth, PMKID solicitation and
+   QoS-Null, **off by default**, and it spoofs an AP, so the same rule applies: **arm it only where every
+   network in radio range is one you own or are explicitly authorized to test.** Visible to
+   intrusion-detection, not a stealth technique.
+11. Optionally, **screen dimming** (ADR-0093), two idle delays in seconds on a board with a panel:
    **Screen dim after** (the backlight drops to a readable ~15% after this long idle; 0 = never dim) and
    **Screen off after** (fully dark after this long; 0 = dim only, never off). Both **off by default**.
    The screen brightens again on a capture or a crack (and on a button press, on button boards), and the
    hunt keeps running the whole time: dimming only changes the backlight, it never sleeps the device.
    Saves battery and reduces the lit-screen tell of a planted unit. Both fields are pre-filled with their
    stored value when you reopen the form, so a re-save to change something else preserves them.
-11. Save. The device stores the credentials and reboots to join the network.
+12. Save. The device stores the credentials and reboots to join the network.
 
 On a board **with a screen**, these join details (the `Sapper-XXXX` name, the `sapper-setup`
 passphrase, and `http://192.168.4.1/`) are shown on the panel while the setup portal is up
@@ -122,7 +134,7 @@ to the setup portal automatically, so a moved or reconfigured appliance can be p
 network without a reflash.
 
 The re-opened form shows your **stored settings** so a re-save does not silently undo them (ADR-0037):
-the **Push these**, **Enable deauth**, **Enable PMKID solicitation** and **Enable QoS-Null stimulation** checkboxes come up reflecting how the device is currently set,
+the **Push these**, **Enable deauth**, **Enable PMKID solicitation**, **Enable QoS-Null stimulation** and **Enable BTM steering** checkboxes come up reflecting how the device is currently set,
 and the Wi-Fi, wpa-sec key, pwncrack key and webhook URL fields all carry a *"leave blank to keep"* hint. Secret values
 (and the SSID) are never displayed — only the fact that one is stored — so nothing sensitive is exposed to
 anyone on the setup AP. **Leave the network name blank to keep your current Wi-Fi**, and **leave the key
@@ -392,6 +404,7 @@ This repo's `package.json` is the verification-script registry (ADR-0004), not a
 | `npm run verify:deauth-loop` | Serial-driven autonomous-deauth verify on an attached board (slice-0030, lane 3). **Authorized environments only.** Drives the **shipped** `cardputer` binary, provisioned via the portal with **Enable deauth** checked and an authorized AP on air; proves an armed *shipped* loop transmits real deauth during its hunt (`[DEAUTH] ARMED`, repeating `txOk>0`). Logs to `artifacts/0030-deauth-loop-tx.txt`. See the script header. |
 | `npm run verify:solicit` | Serial-driven autonomous clientless-PMKID-solicitation verify on an attached board (slice-0113, lane 3). **Authorized environments only.** Drives a **shipped** binary, provisioned via the portal with **Enable PMKID solicitation** checked and an authorized AP on air; proves an armed *shipped* loop injects the blind auth/assoc pair during its hunt (`[SOLICIT] ARMED`, repeating `txOk>0`). Logs to `artifacts/0113-solicit-loop-tx.txt`. See the script header. |
 | `npm run verify:qosnull` | Serial-driven autonomous QoS-Null-stimulation verify on an attached board (slice-0133, lane 3). **Authorized environments only.** Drives a **shipped** binary, provisioned via the portal with **Enable QoS-Null stimulation** checked and an authorized AP **with an associated client** on air; proves an armed *shipped* loop puts QoS-Null frames on air during its hunt (`[QOSNULL] ARMED`, repeating `txOk>0`). Logs to `artifacts/0134-qos-null-loop-tx.txt`. See the script header. |
+| `npm run verify:btm` | Serial-driven autonomous BTM-steering verify on an attached board (slice-0135, lane 3). **Authorized environments only.** Drives a **shipped** binary, provisioned via the portal with **Enable BTM steering** checked and an authorized **PMF-required** AP on air; proves an armed *shipped* loop puts a BTM Request on air during its hunt (`[BTM] ARMED`, repeating `txOk>0`). Proves the transmit only, **not** whether the frame survives PMF (the deferred field question). Logs to `artifacts/0136-btm-loop-tx.txt`. See the script header. |
 | `npm run verify:capture-notify` | Serial-driven capture-notification verify on an attached board with a panel (slice-0032, lane 3). Flash the `cardputer_testhooks` build with `SAPPER_TEST_CAPTURE=1` (no network or credentials needed — a capture is announced at enqueue); proves a real board emits a repeating `[CAPTURE] essid=…` line and dumps the panel to `artifacts/0032-capture-notify.png`. Confirm the CAPTURED banner names the injected network against the artifact. See the script header. |
 | `npm run verify:hunt-hud` | Serial-driven live-hunt-HUD verify on an attached board with a panel (slice-0034, lane 3). Flash the `cardputer_testhooks` build with `SAPPER_TEST_HUNT_HUD=1` (no network needed), on a quiet channel; injects a synthetic AP + handshake through the engine's `onFrame` seam so the panel shows the live-hunt line, and dumps it to `artifacts/0034-hunt-hud.png`. Confirm the target + Beacon/M1/M2 indicators + progress bar render against the artifact. See the script header. |
 | `npm run verify:webhook-capture` | Serial-driven capture-push webhook verify on an attached board (slice-0036, lane 3). Flash the `cardputer_testhooks` build with the same real credentials, a real `SAPPER_TEST_WEBHOOK_URL`, and `SAPPER_TEST_WEBHOOK_CAPTURE=1`; forces capture-push on, injects a synthetic capture fact, and proves the transport POSTs a "captured" notification (ESSID/BSSID, no PSK) to the live endpoint (2xx). Confirm it arrived. See the script header. |

@@ -66,6 +66,7 @@ void CaptivePortal::handleRoot() {
         model.deauthArmed = stored.deauthEnabled;
         model.pmkidSolicit = stored.pmkidSolicit;  // the second active-TX arm (ADR-0110 #5d).
         model.qosNullStim = stored.qosNullStim;     // the third active-TX arm (ADR-0132).
+        model.btmSteer = stored.btmSteer;           // the fourth active-TX arm (ADR-0134).
         model.notifyCaptured = stored.notifyCaptured;
         model.notifyCracked = stored.notifyCracked;
         model.notifySyncError = stored.notifySyncError;

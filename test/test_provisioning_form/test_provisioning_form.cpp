@@ -134,6 +134,23 @@ void test_qosnull_checkbox_reflects_model(void) {
     TEST_ASSERT_NULL(strstr(html2, "name='qosnull' type='checkbox' checked>"));
 }
 
+void test_btm_checkbox_reflects_model(void) {
+    // Armed: the checkbox renders ` checked`; a toggle, not a secret, so the model carries only a bool
+    // (ADR-0134), like the other three arms.
+    SetupFormModel armed = {};
+    armed.btmSteer = true;
+    char html[kSetupFormBufSize];
+    TEST_ASSERT_NOT_EQUAL(0, buildSetupForm(armed, html, sizeof(html)));
+    TEST_ASSERT_NOT_NULL(strstr(html, "name='btm' type='checkbox' checked>"));
+
+    // Un-armed (the default model): the checkbox closes immediately, never ` checked`.
+    SetupFormModel disarmed = {};
+    char html2[kSetupFormBufSize];
+    TEST_ASSERT_NOT_EQUAL(0, buildSetupForm(disarmed, html2, sizeof(html2)));
+    TEST_ASSERT_NOT_NULL(strstr(html2, "name='btm' type='checkbox'>"));
+    TEST_ASSERT_NULL(strstr(html2, "name='btm' type='checkbox' checked>"));
+}
+
 // --- buildSetupForm: "a secret is stored" invites keep, never echoes it ------
 
 void test_stored_key_drops_required_and_hints_keep(void) {
@@ -565,6 +582,7 @@ void test_parse_setup_form_submission_reads_every_field(void) {
     args.set("deauth", "on");
     args.set("pmkid", "on");
     args.set("qosnull", "on");
+    args.set("btm", "on");
     args.set("nCaptured", "on");
     args.set("nCracked", "on");
     // nSyncErr deliberately absent -> must read as off (an unchecked box posts nothing).
@@ -585,6 +603,7 @@ void test_parse_setup_form_submission_reads_every_field(void) {
     TEST_ASSERT_TRUE(submitted.deauthEnabled);
     TEST_ASSERT_TRUE(submitted.pmkidSolicit);
     TEST_ASSERT_TRUE(submitted.qosNullStim);
+    TEST_ASSERT_TRUE(submitted.btmSteer);
     TEST_ASSERT_TRUE(submitted.notifyCaptured);
     TEST_ASSERT_TRUE(submitted.notifyCracked);
     TEST_ASSERT_FALSE(submitted.notifySyncError);  // absent checkbox -> off
@@ -609,6 +628,7 @@ void test_parse_setup_form_submission_defaults_absent_fields(void) {
     TEST_ASSERT_FALSE(submitted.deauthEnabled);
     TEST_ASSERT_FALSE(submitted.pmkidSolicit);
     TEST_ASSERT_FALSE(submitted.qosNullStim);
+    TEST_ASSERT_FALSE(submitted.btmSteer);
     TEST_ASSERT_FALSE(submitted.notifyCaptured);
     TEST_ASSERT_FALSE(submitted.notifyCracked);
     TEST_ASSERT_FALSE(submitted.notifySyncError);
@@ -636,6 +656,7 @@ int main(int, char**) {
     RUN_TEST(test_checkboxes_reflect_model);
     RUN_TEST(test_pmkid_checkbox_reflects_model);
     RUN_TEST(test_qosnull_checkbox_reflects_model);
+    RUN_TEST(test_btm_checkbox_reflects_model);
     RUN_TEST(test_stored_key_drops_required_and_hints_keep);
     RUN_TEST(test_absent_key_keeps_required);
     RUN_TEST(test_stored_webhook_hints_keep);

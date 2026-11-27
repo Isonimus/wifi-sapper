@@ -31,6 +31,8 @@ struct SetupFormModel {
                             ///< not a secret, so its stored state renders back like the deauth arm.
     bool qosNullStim;       ///< Render the QoS-Null-stim arm checkbox `checked` (ADR-0132). A toggle, not a
                             ///< secret, so its stored state renders back like the deauth arm.
+    bool btmSteer;          ///< Render the BTM-steering arm checkbox `checked` (ADR-0134). A toggle, not a
+                            ///< secret, so its stored state renders back like the deauth arm.
     bool notifyCaptured;    ///< Render the "captures" push checkbox `checked`.
     bool notifyCracked;     ///< Render the "cracked" push checkbox `checked`.
     bool notifySyncError;   ///< Render the "sync errors" push checkbox `checked`.
@@ -67,7 +69,7 @@ struct SetupFormModel {
 /// test_form_carries_the_theme_and_wordmark_in_the_head renders a zeroed model (every box unchecked), so
 /// it asserts only that this fit holds. A compile-time size so `buildSetupForm` fails loud (returns 0)
 /// rather than truncating if it ever outgrows this, the real guard regardless of the exact worst case.
-constexpr size_t kSetupFormBufSize = 6144;
+constexpr size_t kSetupFormBufSize = 6656;
 
 /**
  * @brief Render the setup form HTML from @p model into @p out. Pure; no secret can appear (see the

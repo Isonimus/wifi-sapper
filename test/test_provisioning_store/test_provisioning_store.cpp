@@ -206,6 +206,44 @@ void test_qosnull_stim_absent_key_loads_disarmed(void) {
     TEST_ASSERT_FALSE(out.qosNullStim);
 }
 
+void test_btm_steer_arm_roundtrips_and_defaults_off(void) {
+    // A default record is un-armed and stays so across a round-trip — BTM steering (which impersonates an AP
+    // steering its clients) is never a side effect of provisioning credentials, like the other three arms
+    // (ADR-0134).
+    ProvisioningRecord disarmed = makeRecord("net-a", "passAAAAAAAA", "keyAAAAAAAA");
+    TEST_ASSERT_FALSE(disarmed.btmSteer);
+    TEST_ASSERT_TRUE(persistProvisioning(disarmed));
+    ProvisioningRecord out = {};
+    TEST_ASSERT_TRUE(loadProvisioning(out));
+    TEST_ASSERT_FALSE(out.btmSteer);
+
+    // Explicitly armed: the flag persists and loads back armed, independent of the other three arms (off).
+    ProvisioningRecord armed = makeRecord("net-b", "passBBBBBBBB", "keyBBBBBBBB");
+    armed.btmSteer = true;
+    TEST_ASSERT_TRUE(persistProvisioning(armed));
+    ProvisioningRecord out2 = {};
+    TEST_ASSERT_TRUE(loadProvisioning(out2));
+    TEST_ASSERT_TRUE(out2.btmSteer);
+    TEST_ASSERT_FALSE(out2.deauthEnabled);
+    TEST_ASSERT_FALSE(out2.pmkidSolicit);
+    TEST_ASSERT_FALSE(out2.qosNullStim);
+}
+
+void test_btm_steer_absent_key_loads_disarmed(void) {
+    // A device provisioned before the BTM arm existed: a valid triad in NVS but no btm_arm key.
+    // loadProvisioning must read the missing key as false — an upgrade never silently arms steering.
+    Preferences prefs;
+    TEST_ASSERT_TRUE(prefs.begin("sapper", /*readOnly=*/false));
+    prefs.putString("wifi_ssid", "legacy-net");
+    prefs.putString("wifi_pass", "legacypass1");
+    prefs.putString("wpasec_key", "legacykey01");
+    prefs.end();
+
+    ProvisioningRecord out = {};
+    TEST_ASSERT_TRUE(loadProvisioning(out));
+    TEST_ASSERT_FALSE(out.btmSteer);
+}
+
 // --- slice-0036: the per-type push selector round-trips, with migration defaults (ADR-0035) ---------
 
 void test_notify_selector_roundtrips(void) {
@@ -345,6 +383,8 @@ int main(int, char**) {
     RUN_TEST(test_pmkid_solicit_absent_key_loads_disarmed);
     RUN_TEST(test_qosnull_stim_arm_roundtrips_and_defaults_off);
     RUN_TEST(test_qosnull_stim_absent_key_loads_disarmed);
+    RUN_TEST(test_btm_steer_arm_roundtrips_and_defaults_off);
+    RUN_TEST(test_btm_steer_absent_key_loads_disarmed);
     RUN_TEST(test_notify_selector_roundtrips);
     RUN_TEST(test_notify_absent_keys_load_with_migration_defaults);
     RUN_TEST(test_maintenance_pass_roundtrips);

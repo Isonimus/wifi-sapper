@@ -22,8 +22,10 @@ int16_t scoreTarget(const TargetScoreInputs& in) noexcept {
     // PMF deauth-only demote: a PMF-Required AP is unproductive when deauth is the sole PMF-productive
     // lever (802.11w drops the unprotected burst, ADR-0126). Withheld when solicit or QoS-Null is armed,
     // since both reach a PMF-Required AP (solicit is PMF-exempt, ADR-0110; QoS-Null is an unprotected data
-    // frame, ADR-0132), making such an AP a full-value target. A demote, not a skip.
-    if (in.pmfRequired && in.deauthArmed && !in.solicitArmed && !in.qosNullArmed) {
+    // frame, ADR-0132); and withheld when BTM is armed, a PMF-Required-specific lever whose arming is
+    // operator intent to pursue such targets (ADR-0134). Each makes such an AP a full-value target. A
+    // demote, not a skip.
+    if (in.pmfRequired && in.deauthArmed && !in.solicitArmed && !in.qosNullArmed && !in.btmSteerArmed) {
         score -= kPmfDeauthOnlyDemote;
     }
 

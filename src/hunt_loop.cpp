@@ -286,6 +286,12 @@ uint32_t g_solicitHbDueMs = 0;
 bool g_qosNullArmed = false;
 uint32_t g_qosNullHbDueMs = 0;
 
+// BTM-steering arm state + heartbeat (ADR-0134): when armed, log the engine's BTM TX counts on the same
+// 2 s cadence so a surface and the on-air verify can see a shipped binary injecting a BTM Request while
+// hunting a PMF-Required target. Its own due-timer, like the solicit/QoS-Null ones. Experimental.
+bool g_btmArmed = false;
+uint32_t g_btmHbDueMs = 0;
+
 // Edge-tracks the supervisor's drain counter so a submitted-store flush failure (ADR-0065 #3) is logged
 // loud once per failing drain, not re-logged every pump (§3 fail-loud, without the spam).
 uint32_t g_lastLoggedDrainCount = 0;
@@ -412,13 +418,15 @@ bool huntLoopBegin(const ProvisioningRecord& creds, const UploadSupervisorConfig
     g_deauthArmed = g_creds.deauthEnabled;
     g_solicitArmed = g_creds.pmkidSolicit;
     g_qosNullArmed = g_creds.qosNullStim;
-    const bool rawTxArmed = g_deauthArmed || g_solicitArmed || g_qosNullArmed;
+    g_btmArmed = g_creds.btmSteer;
+    const bool rawTxArmed = g_deauthArmed || g_solicitArmed || g_qosNullArmed || g_btmArmed;
     g_engine = new (g_engineStorage)
         HuntEngine(g_sniffer, g_registry, g_relay, kShippedHopChannels, kShippedHopChannelCount,
                    HuntConfig{}, rawTxArmed ? &g_rawTx : nullptr);
     g_engine->setDeauthArmed(g_deauthArmed);
     g_engine->setSolicitArmed(g_solicitArmed);
     g_engine->setQosNullArmed(g_qosNullArmed);
+    g_engine->setBtmArmed(g_btmArmed);
     g_station = new (g_stationStorage) Esp32StationControl(g_creds.ssid, g_creds.pass);
     g_sync = new (g_syncStorage) CrackedSync(g_fetcher, *g_manifest, g_creds.key, g_bus);
     g_session = new (g_sessionStorage) ScheduledSyncSession(g_scheduler, *g_sync);
@@ -555,6 +563,11 @@ bool huntLoopBegin(const ProvisioningRecord& creds, const UploadSupervisorConfig
     Serial.println(g_qosNullArmed
         ? "[QOSNULL] ARMED - stimulating observed clients of captured APs (authorized use only)"
         : "[QOSNULL] disarmed - no QoS-Null stimulation (arm via the provisioning portal)");
+    // Announce the BTM-steering arm (ADR-0134): an armed appliance injects a spoofed 802.11v BTM Request at
+    // PMF-Required APs it captures. Experimental (PMF survival unproven). The on-air verify greps the ARMED line.
+    Serial.println(g_btmArmed
+        ? "[BTM] ARMED - steering clients of PMF-required captured APs (experimental; authorized use only)"
+        : "[BTM] disarmed - no BTM steering (arm via the provisioning portal)");
     g_supervisor->begin(millis());  // also seeds the hourly sync cadence (SyncSession::begin).
     g_ledDriver.begin();            // configure the LED GPIO now the Arduino core is up.
     g_ledSurface.begin(millis());   // light the LED in its hunting heartbeat.
@@ -645,6 +658,16 @@ void huntLoopPump() {
         Serial.printf("[QOSNULL] txOk=%lu txFail=%lu capturing=%d\n",
                       static_cast<unsigned long>(g_engine->qosNullTxOk()),
                       static_cast<unsigned long>(g_engine->qosNullTxFail()),
+                      g_engine->capturingBssid() != nullptr ? 1 : 0);
+    }
+    // BTM heartbeat (ADR-0134): only when armed, so a disarmed shipped binary stays silent on it. The
+    // repeating txOk line is what the on-air verify gates on (the solicit/deauth/QoS-Null boot-once lesson).
+    // txOk ticks once per PMF-Required target lock (one BTM per lock), so it climbs slower than the burst arms.
+    if (g_btmArmed && reached(now, g_btmHbDueMs)) {
+        g_btmHbDueMs = now + kDeauthHeartbeatMs;
+        Serial.printf("[BTM] txOk=%lu txFail=%lu capturing=%d\n",
+                      static_cast<unsigned long>(g_engine->btmTxOk()),
+                      static_cast<unsigned long>(g_engine->btmTxFail()),
                       g_engine->capturingBssid() != nullptr ? 1 : 0);
     }
 }

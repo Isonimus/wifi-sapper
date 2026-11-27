@@ -26,6 +26,7 @@ struct TargetScoreInputs {
     bool deauthArmed;         ///< The deauth lever is armed this hunt (ADR-0029).
     bool solicitArmed;        ///< The clientless-PMKID solicit lever is armed this hunt (ADR-0110).
     bool qosNullArmed;        ///< The QoS-Null quiet-client stimulation lever is armed this hunt (ADR-0132).
+    bool btmSteerArmed;       ///< The 802.11v BTM steering lever is armed this hunt (ADR-0134).
     uint8_t priorFailures;    ///< Consecutive empty capture windows for this BSSID (0 == fresh).
 };
 
@@ -40,10 +41,12 @@ constexpr int16_t kRssiBaseOffset = 100;
 /// ADR-0130 #54 clause (c), broadened by ADR-0132).
 constexpr int16_t kClientPresenceBoost = 15;
 /// Subtracted when the AP is PMF-Required AND deauth is the only PMF-productive lever armed (deauth on,
-/// solicit AND QoS-Null off): an unprotected deauth is dropped by 802.11w, so such a target is
+/// solicit AND QoS-Null AND BTM off): an unprotected deauth is dropped by 802.11w, so such a target is
 /// unproductive and should not win a round over an equal-signal non-PMF AP (ADR-0126/-0130). Withheld
 /// when solicit or QoS-Null is armed, since both reach a PMF-Required AP (the PMKID solicit is PMF-exempt,
-/// ADR-0110; a QoS-Null is a data frame 802.11w does not protect, ADR-0132). A demote, not a skip.
+/// ADR-0110; a QoS-Null is a data frame 802.11w does not protect, ADR-0132); and withheld when BTM is
+/// armed, a PMF-Required-specific lever whose arming is operator intent to pursue such targets (ADR-0134).
+/// A demote, not a skip.
 constexpr int16_t kPmfDeauthOnlyDemote = 20;
 /// Subtracted per prior consecutive empty window, floored at kMaxFailureDemote: a repeatedly-empty AP is
 /// deprioritised within the cycle without being suppressed (the engine's cooldown gate does the actual

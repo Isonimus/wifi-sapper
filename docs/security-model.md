@@ -55,18 +55,22 @@ decision with a threat model, not a gap to "fix":
   one, it falls back to the public default `sapper-setup`, and anyone in radio range who knows that
   default could read the recovered passwords. The on-device panel shows only a count, never the
   passwords, because the panel is over-the-shoulder visible.
-- **The raw-transmit capability ships in every binary, gated by three default-off arms.** The
+- **The raw-transmit capability ships in every binary, gated by four default-off arms.** The
   low-level ability to transmit raw frames (for management frames, via the SDK sanity-check bypass) is
   compiled into every device build, but a frame is put on air **only** when the operator has explicitly
-  armed one of three independent portal toggles, each **off by default**: **deauth** (broadcast
+  armed one of four independent portal toggles, each **off by default**: **deauth** (broadcast
   deauth/disassoc to force a reassociation, ADR-0029), **PMKID solicitation** (a spoofed open-auth then
-  association request to draw a clientless PMKID, ADR-0110), and **QoS-Null stimulation** (spoofed
+  association request to draw a clientless PMKID, ADR-0110), **QoS-Null stimulation** (spoofed
   QoS-Null data frames that nudge an observed client, including on a PMF-required AP a deauth cannot
-  reach, ADR-0132). A disarmed or unprovisioned device transmits nothing (invariant #16/#47/#55). All
-  three impersonate a station or AP, so each is operator-armed; the capability ships because the
-  appliance's authorized-pentest purpose needs these levers in the hunt loop, and the default-off arms
-  are what keep a lost or misused unit from transmitting. QoS-Null in particular is **visible to
-  intrusion-detection** (an unassociated data-frame stream from an unknown MAC), not a stealth path.
+  reach, ADR-0132), and **BTM steering** (a spoofed 802.11v BSS Transition Management request that
+  steers the clients of a PMF-required AP into reassociating, ADR-0134). A disarmed or unprovisioned
+  device transmits nothing (invariant #16/#47/#55/#56). All four impersonate a station or AP, so each is
+  operator-armed; the capability ships because the appliance's authorized-pentest purpose needs these
+  levers in the hunt loop, and the default-off arms are what keep a lost or misused unit from
+  transmitting. QoS-Null and BTM are both **visible to intrusion-detection**, not stealth paths; BTM is
+  additionally **experimental**, since whether a spoofed, unprotected transition request is honoured
+  under Protected Management Frames is unproven on real client stacks (the on-air transmit is verified,
+  the roam effect is a tracked open question, not a claim).
 - **The setup access point uses a public default password.** During first-boot provisioning the
   device raises `Sapper-XXXX` with the published passphrase `sapper-setup` so a freshly flashed
   device can be reached with no prior secret. Anyone in range during provisioning could join it;

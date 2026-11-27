@@ -22,6 +22,7 @@ constexpr char kKeyWebhook[] = "webhook_url";  // 11 chars, within NVS's 15-char
 constexpr char kKeyDeauth[] = "deauth_arm";    // 10 chars; the default-off deauth arm flag (ADR-0029).
 constexpr char kKeyPmkid[] = "pmkid_arm";      // 9 chars; the default-off PMKID-solicit arm flag (ADR-0110).
 constexpr char kKeyQosNull[] = "qosnull_arm";  // 11 chars; the default-off QoS-Null stim arm flag (ADR-0132).
+constexpr char kKeyBtm[] = "btm_arm";          // 7 chars; the default-off BTM-steering arm flag (ADR-0134).
 // Per-type push selector (ADR-0035, §4 #19); each within NVS's 15-char key limit. notify_crk defaults
 // TRUE on read to preserve the pre-0035 crack push; the other two default FALSE (opt-in, high-volume).
 constexpr char kKeyNotifyCap[] = "notify_cap";
@@ -63,6 +64,10 @@ bool loadProvisioning(ProvisioningRecord& out) {
     // whose operator left the box unchecked, reads back un-armed — QoS-Null (which spoofs an observed
     // client's MAC) is never silent. Independent of the other two arms; not part of the validity gate.
     out.qosNullStim = prefs.getBool(kKeyQosNull, /*defaultValue=*/false);
+    // Default-off (ADR-0134): the fourth active-TX arm. A device provisioned before it existed, or one
+    // whose operator left the box unchecked, reads back un-armed — BTM steering (which impersonates an AP
+    // steering its clients) is never silent. Independent of the other three arms; not part of the gate.
+    out.btmSteer = prefs.getBool(kKeyBtm, /*defaultValue=*/false);
     // Per-type push selector (ADR-0035 decision 5). notifyCracked defaults TRUE so a device provisioned
     // before this slice keeps its ADR-0023 crack push; the two new, high-volume types default FALSE so an
     // upgrade never starts a surprise flood. Optional, like the webhook — not part of the validity gate.
@@ -126,6 +131,9 @@ bool persistProvisioning(const ProvisioningRecord& record) {
     // The QoS-Null stim arm (ADR-0132): one byte, riding the same all-or-nothing clear() below so a
     // partial write never leaves a stale arm state beside a fresh triad (the deauth-arm shape).
     const bool wroteQosNull = prefs.putBool(kKeyQosNull, record.qosNullStim) == sizeof(uint8_t);
+    // The BTM-steering arm (ADR-0134): one byte, riding the same all-or-nothing clear() below so a partial
+    // write never leaves a stale arm state beside a fresh triad (the deauth-arm shape).
+    const bool wroteBtm = prefs.putBool(kKeyBtm, record.btmSteer) == sizeof(uint8_t);
     // The per-type push selector (ADR-0035): three one-byte flags, riding the same all-or-nothing clear()
     // below so a partial write never leaves a stale selector beside a fresh triad.
     const bool wroteNotifyCap = prefs.putBool(kKeyNotifyCap, record.notifyCaptured) == sizeof(uint8_t);
@@ -146,7 +154,7 @@ bool persistProvisioning(const ProvisioningRecord& record) {
     const bool wrotePwncrack =
         prefs.putString(kKeyPwncrack, record.pwncrackKey) == std::strlen(record.pwncrackKey);
     const bool wrote = wrotePass && wroteKey && wroteSsid && wroteWebhook && wroteDeauth &&
-                       wrotePmkid && wroteQosNull && wroteNotifyCap && wroteNotifyCrk && wroteNotifyErr &&
+                       wrotePmkid && wroteQosNull && wroteBtm && wroteNotifyCap && wroteNotifyCrk && wroteNotifyErr &&
                        wroteMaintPass && wroteDimAfter && wroteOffAfter && wrotePwncrack;
     if (!wrote) {
         prefs.clear();  // partial write — wipe so no mixed triad can survive to the next boot.

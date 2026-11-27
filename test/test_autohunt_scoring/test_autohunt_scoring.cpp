@@ -22,6 +22,7 @@ static TargetScoreInputs base(int8_t rssi) {
     in.deauthArmed = false;
     in.solicitArmed = false;
     in.qosNullArmed = false;
+    in.btmSteerArmed = false;
     in.priorFailures = 0;
     return in;
 }
@@ -125,6 +126,24 @@ void test_pmf_demote_withheld_when_qosnull_armed(void) {
     TEST_ASSERT_EQUAL_INT16(50, scoreTarget(in));
 }
 
+void test_pmf_demote_withheld_when_btm_armed(void) {
+    // BTM steering is a PMF-Required-specific lever (ADR-0134): arming it is operator intent to pursue such
+    // targets, so the deauth-only demote is withheld the moment BTM is armed. Here deauth is also armed (so
+    // the demote would otherwise fire) and solicit/QoS-Null stay off, to prove BTM alone lifts it.
+    TargetScoreInputs in = base(-50);
+    in.pmfRequired = true;
+    in.deauthArmed = true;
+    in.btmSteerArmed = true;  // solicit and QoS-Null stay off.
+    TEST_ASSERT_EQUAL_INT16(50, scoreTarget(in));
+
+    // BTM does NOT weight the client-presence boost (it is broadcast/client-independent, unlike deauth and
+    // QoS-Null): a client observed with only BTM armed scores on signal alone, no boost.
+    TargetScoreInputs clientBtm = base(-50);
+    clientBtm.clientsObserved = true;
+    clientBtm.btmSteerArmed = true;  // deauth and QoS-Null stay off.
+    TEST_ASSERT_EQUAL_INT16(50, scoreTarget(clientBtm));
+}
+
 void test_prior_failure_demote_accumulates_then_floors(void) {
     // Each consecutive empty window deprioritises the AP within the cycle, floored so a long streak cannot
     // drive it arbitrarily low (the engine cooldown, not the score, suppresses it outright).
@@ -155,6 +174,7 @@ int main(int, char**) {
     RUN_TEST(test_pmf_demote_only_when_deauth_is_the_sole_lever);
     RUN_TEST(test_client_boost_applies_with_qosnull_armed_and_deauth_off);
     RUN_TEST(test_pmf_demote_withheld_when_qosnull_armed);
+    RUN_TEST(test_pmf_demote_withheld_when_btm_armed);
     RUN_TEST(test_prior_failure_demote_accumulates_then_floors);
     RUN_TEST(test_terms_combine_additively);
     return UNITY_END();
