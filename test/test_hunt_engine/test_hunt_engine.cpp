@@ -1260,6 +1260,74 @@ void test_solicit_rejected_frames_count_as_fail(void) {
     TEST_ASSERT_EQUAL_UINT32(1, engine.solicitTxFail());
 }
 
+// --- PMF-aware deauth suppression (slice-0127; ADR-0126) -------------------------------------------
+
+void test_deauth_suppressed_on_pmf_required_target_but_still_captured(void) {
+    // A PMF-Required AP drops our unprotected spoofed deauth, so the burst is wasted airtime (ADR-0126). With
+    // deauth armed and the target PMF-Required, the engine sends NO deauth, yet still targets the AP for
+    // passive capture. Fail-before: without the suppression the armed engine deauths every target.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig(), &tx);
+    engine.setDeauthArmed(true);
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(sapper_test::withRsnPmf(buildBeacon(kApA, "Modern", 1), sapper_test::RsnPmf::Required));
+    engine.tick(30);  // discovery ends -> quiesce toward capture.
+    engine.tick(35);  // capture kApA (PMF-Required) — still targeted, not skipped.
+    TEST_ASSERT_EQUAL(static_cast<int>(HuntEngine::Phase::Capturing), static_cast<int>(engine.phase()));
+    TEST_ASSERT_TRUE(bssidIs(engine.capturingBssid(), kApA));  // targeted for passive capture.
+
+    engine.tick(36);  // a Capturing tick: the deauth cadence is due, but PMF-Required suppresses the burst.
+    engine.tick(46);  // the next cadence boundary — still suppressed.
+    TEST_ASSERT_EQUAL_UINT32(0, tx.count());            // nothing was handed to the seam,
+    TEST_ASSERT_EQUAL_UINT32(0, engine.deauthTxOk());   // no deauth landed,
+    TEST_ASSERT_EQUAL_UINT32(0, engine.deauthTxFail()); // and none counted as a fail (suppressed, not refused).
+}
+
+void test_deauth_still_fires_on_a_non_pmf_required_target(void) {
+    // The suppression is PMF-gated, never a blanket disarm: a PMF-Capable (MFPC-only) AP does not require PMF,
+    // so an unprotected deauth still lands there and the armed engine deauths it as before (ADR-0126).
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig(), &tx);
+    engine.setDeauthArmed(true);
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(sapper_test::withRsnPmf(buildBeacon(kApA, "Capable", 1), sapper_test::RsnPmf::Capable));
+    engine.tick(30);
+    engine.tick(35);  // capture kApA (PMF-Capable, not required).
+    engine.tick(36);  // cadence due -> a deauth + disassoc burst, as for any non-PMF-Required target.
+    TEST_ASSERT_EQUAL_UINT32(2, tx.count());
+    TEST_ASSERT_EQUAL_UINT32(2, engine.deauthTxOk());
+}
+
+void test_pmf_required_target_still_solicited_the_degraded_route(void) {
+    // The locked fall-to-solicit route (ADR-0126 / adversary:ADR-0153): PMKID solicitation is a data-frame
+    // exchange 802.11w does not protect, so a PMF-Required target that suppresses deauth is still solicited
+    // when the solicit arm is set. Fail-before: a blanket PMF skip would stop soliciting the AP too.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig(), &tx);
+    engine.setDeauthArmed(true);   // armed, but PMF-Required will suppress it,
+    engine.setSolicitArmed(true);  // while the PMF-exempt solicit still runs.
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(sapper_test::withRsnPmf(buildBeacon(kApA, "Modern", 1), sapper_test::RsnPmf::Required));
+    engine.tick(30);
+    engine.tick(35);  // capture kApA (PMF-Required).
+    engine.tick(36);  // open-auth fires (solicit); deauth suppressed.
+    engine.tick(41);  // association request fires (solicit).
+    TEST_ASSERT_GREATER_THAN_UINT32(0, engine.solicitTxOk());  // solicited despite PMF — the degraded route,
+    TEST_ASSERT_EQUAL_UINT32(0, engine.deauthTxOk());          // but never deauthed.
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_discovers_then_captures_then_advances);
@@ -1304,5 +1372,8 @@ int main(int, char**) {
     RUN_TEST(test_deauth_armed_only_transmits_deauth_not_solicit);
     RUN_TEST(test_transmitter_present_but_unarmed_transmits_nothing);
     RUN_TEST(test_solicit_rejected_frames_count_as_fail);
+    RUN_TEST(test_deauth_suppressed_on_pmf_required_target_but_still_captured);
+    RUN_TEST(test_deauth_still_fires_on_a_non_pmf_required_target);
+    RUN_TEST(test_pmf_required_target_still_solicited_the_degraded_route);
     return UNITY_END();
 }

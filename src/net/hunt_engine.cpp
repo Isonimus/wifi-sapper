@@ -129,6 +129,7 @@ void HuntEngine::doStartCapturing(uint32_t nowMs) {
                 std::strncpy(capturingSsid_, target.ssid, sizeof(capturingSsid_) - 1);
                 capturingSsid_[sizeof(capturingSsid_) - 1] = '\0';
                 capturingRssi_ = target.rssi;  // discovery RSSI for the HUD signal bucket (ADR-0116 #5); app task.
+                capturingPmfRequired_ = target.pmfRequired;  // suppress deauth on a PMF-Required AP (ADR-0126); app task.
                 activeSink_.store(&handshakeConsumer_, std::memory_order_release);
                 phase_ = Phase::Capturing;
                 phaseDeadlineMs_ = nowMs + config_.captureWindowMs;
@@ -327,6 +328,12 @@ HuntSnapshot HuntEngine::huntSnapshot() const {
 
 void HuntEngine::maybeTransmitDeauth(uint32_t nowMs) {
     if (transmitter_ == nullptr || !deauthArmed_) return;  // no raw-TX path, or deauth disarmed (#16/#5).
+    // PMF-aware suppression (ADR-0126): a PMF-Required AP's 802.11w stack drops our unprotected spoofed
+    // deauth, so the burst only spends airtime and never forces the reassociation we need. Suppress it here
+    // but keep targeting the AP — passive capture runs, and the PMF-exempt PMKID solicit (if armed) is the
+    // degraded route (adversary:ADR-0153). The flag is copied off the discovered AP at retarget, read on the
+    // app task only, so §4 #8/#10 hold. Not an all-deauth disarm: a non-PMF-Required target still deauths.
+    if (capturingPmfRequired_) return;
     if (!reached(nowMs, deauthDueMs_)) return;      // within the cadence gap — let the client reassociate.
     // Reached only from the Capturing branch, so the collector's target IS the parked AP: source and
     // BSSID = capturingBssid(), destination = broadcast (every client of that AP at once, no scanner).

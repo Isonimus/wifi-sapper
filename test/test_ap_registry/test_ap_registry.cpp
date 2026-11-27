@@ -139,6 +139,30 @@ void test_records_open_flag_from_privacy_bit(void) {
     TEST_ASSERT_FALSE(reg.at(b).isOpen);   // encrypted one not.
 }
 
+void test_records_pmf_required_flag_from_rsn_ie(void) {
+    // The registry records each AP's PMF-Required state from its RSN IE, so the hunt can suppress a wasted
+    // deauth against it (ADR-0126). Only the Required tier gates behaviour: a PMF-Capable or a plain
+    // encrypted AP records pmfRequired = false (deauth still attempted there).
+    ApRegistry reg;
+    deliver(reg, sapper_test::withRsnPmf(buildBeacon(kApA, "Modern", 1), sapper_test::RsnPmf::Required));
+    deliver(reg, sapper_test::withRsnPmf(buildBeacon(kApB, "Optional", 6), sapper_test::RsnPmf::Capable));
+
+    const int a = findAp(reg, kApA);
+    const int b = findAp(reg, kApB);
+    TEST_ASSERT_TRUE(a >= 0 && b >= 0);
+    TEST_ASSERT_TRUE(reg.at(a).pmfRequired);   // MFPR set -> deauth suppressed,
+    TEST_ASSERT_FALSE(reg.at(b).pmfRequired);  // MFPC-only (or none) -> deauth attempted.
+}
+
+void test_plain_encrypted_ap_is_not_pmf_required(void) {
+    // An ordinary WPA2 beacon with no RSN IE in this suite's builder advertises no PMF: pmfRequired = false,
+    // so the pre-ADR-0126 deauth behaviour is unchanged for every existing test's beacons.
+    ApRegistry reg;
+    deliver(reg, buildBeacon(kApA, "Plain", 1));  // encrypted, but no RSN IE.
+    TEST_ASSERT_EQUAL_UINT32(1, reg.count());
+    TEST_ASSERT_FALSE(reg.at(0).pmfRequired);
+}
+
 void test_records_rssi_from_the_seam_first_sighting_wins(void) {
     // The registry records each AP's discovery-time RSSI from the value the seam forwards, so the hunt can
     // order targets by a floor (ADR-0068 #31). First-sighting-wins like the SSID/channel: a later, stronger
@@ -175,6 +199,8 @@ int main(int, char**) {
     RUN_TEST(test_non_beacon_frame_is_ignored);
     RUN_TEST(test_hidden_ssid_ap_is_recorded_with_empty_name);
     RUN_TEST(test_records_open_flag_from_privacy_bit);
+    RUN_TEST(test_records_pmf_required_flag_from_rsn_ie);
+    RUN_TEST(test_plain_encrypted_ap_is_not_pmf_required);
     RUN_TEST(test_records_rssi_from_the_seam_first_sighting_wins);
     RUN_TEST(test_overflow_is_reported_not_silently_dropped);
     RUN_TEST(test_reset_clears_the_enumeration);

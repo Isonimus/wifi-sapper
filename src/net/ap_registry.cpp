@@ -43,6 +43,9 @@ void ApRegistry::onFrame(const uint8_t* frame, uint16_t len, int8_t rssi) {
     // sweeping only when the beacon does not state one (ADR-0013 decision #3).
     slot.channel = (advertised != 0) ? advertised : currentChannel_.load(std::memory_order_relaxed);
     slot.isOpen = beaconIsOpen(frame, len);  // recorded here so the hunt can skip an open AP (ADR-0063 #29).
+    // PMF-Required is read off the beacon's RSN IE here, in the pure core (§4 #8), so the hunt can suppress a
+    // wasted deauth against it (ADR-0126); only the Required tier gates behaviour, so the bool is enough.
+    slot.pmfRequired = (beaconPmf(frame, len) == PmfStatus::Required);
     slot.rssi = rssi;  // discovery-time (first-sighting) signal — orders the hunt by a floor (ADR-0068 #31).
 
     count_.store(n + 1, std::memory_order_release);

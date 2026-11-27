@@ -54,6 +54,42 @@ inline std::vector<uint8_t> buildBeacon(const uint8_t bssid[6], const std::strin
     return f;
 }
 
+/// The Protected-Management-Frames tier an RSN IE advertises, for withRsnPmf (ADR-0126 / adversary:ADR-0153).
+enum class RsnPmf { None, Capable, Required };
+
+/// Append an RSN Information Element (id 48) to @p beacon advertising @p pmf through its RSN Capabilities
+/// MFPR (bit 6) / MFPC (bit 7) bits, over a minimal CCMP-group / CCMP-pairwise / PSK-AKM body (the exact
+/// variable-length suite lists the PMF walk must step over to reach RSN Capabilities). Returns the extended
+/// frame so a test builds "a beacon that advertises PMF-Required" in named terms. @p omitCaps leaves the RSN
+/// Capabilities field off entirely (a minimal RSN IE), exercising the "field absent -> None" path.
+inline std::vector<uint8_t> withRsnPmf(std::vector<uint8_t> beacon, RsnPmf pmf, bool omitCaps = false) {
+    std::vector<uint8_t> body;
+    body.push_back(0x01);
+    body.push_back(0x00);  // Version 1.
+    const uint8_t ccmp[4] = {0x00, 0x0F, 0xAC, 0x04};
+    body.insert(body.end(), ccmp, ccmp + 4);  // Group cipher suite: CCMP.
+    body.push_back(0x01);
+    body.push_back(0x00);                      // Pairwise suite count: 1.
+    body.insert(body.end(), ccmp, ccmp + 4);  // Pairwise suite: CCMP.
+    const uint8_t psk[4] = {0x00, 0x0F, 0xAC, 0x02};
+    body.push_back(0x01);
+    body.push_back(0x00);                    // AKM suite count: 1.
+    body.insert(body.end(), psk, psk + 4);  // AKM suite: PSK.
+    if (!omitCaps) {
+        uint8_t capsLow = 0;
+        // A Required AP is also Capable, so Required sets both bits (as a real 802.11w AP does); the decoder
+        // reads MFPR first, so this still classifies as Required.
+        if (pmf == RsnPmf::Required) capsLow |= 0x40;                               // MFPR (bit 6).
+        if (pmf == RsnPmf::Required || pmf == RsnPmf::Capable) capsLow |= 0x80;     // MFPC (bit 7).
+        body.push_back(capsLow);
+        body.push_back(0x00);  // RSN Capabilities high octet (no bits of interest).
+    }
+    beacon.push_back(0x30);                                 // RSN IE element id (48).
+    beacon.push_back(static_cast<uint8_t>(body.size()));    // RSN IE length.
+    beacon.insert(beacon.end(), body.begin(), body.end());
+    return beacon;
+}
+
 /// Build an EAPOL-Key data frame for @p bssid carrying @p keyInfo. @p fromAp true = AP→client
 /// (From-DS, BSSID in Addr2); false = client→AP (To-DS, BSSID in Addr1). @p extraKeyDataLen pads the
 /// EAPOL body past the 99-byte minimum (default 0) so a test can build a large-but-valid M2 near

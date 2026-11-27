@@ -12,6 +12,8 @@ each `v*` tag, ADR-0095); this file is the curated human narrative. A live docum
 
 ## Unreleased
 
+- **The hunt no longer wastes a deauth on an access point that requires Protected Management Frames.** An armed deauth against a PMF-Required (802.11w) AP is silently dropped by its stack, so the burst was spent for nothing; the hunt now reads the PMF bit from the beacon and suppresses the deauth there while still capturing the AP passively and, if armed, soliciting a PMKID (the PMF-exempt route). Non-PMF access points are deauthed exactly as before (slice-0127, ADR-0126).
+
 - **The firmware now builds against the owned `esp32-arduino-adv-libs` v0.1.1 instead of the third-party
   Bruce precompiled blob, and the local deauth-weaken build step is gone.** Every board's libs package pins
   the owned build, which ships the weak `ieee80211_raw_frame_sanity_check` baked in, so the

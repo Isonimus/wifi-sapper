@@ -42,6 +42,18 @@ constexpr size_t kMaxSsidOctets = 32;
 constexpr uint16_t kCapabilityOffset = kMacHeaderLen + kBeaconFixedLen - 2;  // 34: caps precede the IEs.
 constexpr uint8_t kCapabilityPrivacyBit = 0x10;                              // bit 4 of the low capability octet.
 
+// RSN Information Element (id 48): its optional RSN Capabilities field carries the PMF bits — MFPR
+// (Management Frame Protection Required, bit 6) and MFPC (Capable, bit 7). The field is the last fixed
+// member of the RSN IE and sits *after* two variable-length suite lists, so reaching it is a length-driven
+// walk: version(2) + group cipher suite(4) + pairwise count(2) + pairwise suites(4*N) + AKM count(2) +
+// AKM suites(4*M), then RSN Capabilities(2). A minimal RSN IE omits RSN Capabilities entirely (ADR-0126).
+constexpr uint8_t kIeRsn = 0x30;                 // RSN Information Element id (48).
+constexpr uint16_t kRsnPairwiseCountOffset = 6;  // version(2) + group cipher suite(4) precede the first count.
+constexpr uint16_t kRsnCountLen = 2;             // each suite-count field is 2 octets (little-endian).
+constexpr uint16_t kRsnSuiteLen = 4;             // every cipher/AKM suite selector is a 4-octet value.
+constexpr uint8_t kRsnCapMfpr = 0x40;            // RSN Capabilities bit 6 (low octet): PMF Required.
+constexpr uint8_t kRsnCapMfpc = 0x80;            // RSN Capabilities bit 7 (low octet): PMF Capable.
+
 // Walk a beacon's tagged-parameter IE list for the element with id `wanted`, returning a pointer to
 // its data (and its length in `ieLen`) or nullptr if absent or the list is malformed. beaconSsid and
 // beaconChannel share this one bounds-checked walk on purpose: a beacon IE that claims more bytes
@@ -167,6 +179,32 @@ bool beaconIsOpen(const uint8_t* frame, uint16_t len) {
     // capture target (ADR-0063), never risk skipping a network we could not classify. Privacy clear = open.
     if (frame == nullptr || len < kCapabilityOffset + 1) return false;
     return (frame[kCapabilityOffset] & kCapabilityPrivacyBit) == 0;
+}
+
+PmfStatus beaconPmf(const uint8_t* frame, uint16_t len) {
+    uint8_t ieLen = 0;
+    const uint8_t* rsn = findBeaconIe(frame, len, kIeRsn, ieLen);
+    if (rsn == nullptr) return PmfStatus::None;  // no RSN IE (WPA1-only or open): PMF not advertised.
+
+    // Step over the two variable-length suite lists to reach the optional RSN Capabilities field. A uint32_t
+    // cursor so a malformed suite count (up to 0xFFFF, *4) cannot overflow the offset and wrap back inside
+    // the IE; at every step bail to None if the next field does not fit, so a truncated/malformed IE fails
+    // toward "not required" (deauth still attempted) rather than reading past the element (quality bar §3).
+    uint32_t pos = kRsnPairwiseCountOffset;
+    if (pos + kRsnCountLen > ieLen) return PmfStatus::None;
+    const uint16_t pairwiseCount = static_cast<uint16_t>(rsn[pos] | (rsn[pos + 1] << 8));
+    pos += kRsnCountLen + static_cast<uint32_t>(pairwiseCount) * kRsnSuiteLen;
+
+    if (pos + kRsnCountLen > ieLen) return PmfStatus::None;
+    const uint16_t akmCount = static_cast<uint16_t>(rsn[pos] | (rsn[pos + 1] << 8));
+    pos += kRsnCountLen + static_cast<uint32_t>(akmCount) * kRsnSuiteLen;
+
+    // RSN Capabilities is a 2-octet field; a minimal RSN IE that stops short of it does not advertise PMF.
+    if (pos + kRsnCountLen > ieLen) return PmfStatus::None;
+    const uint8_t caps = rsn[pos];  // the low octet carries MFPR (bit 6) and MFPC (bit 7).
+    if (caps & kRsnCapMfpr) return PmfStatus::Required;  // mandatory PMF: an unprotected deauth is dropped.
+    if (caps & kRsnCapMfpc) return PmfStatus::Capable;   // optional PMF: an unprotected deauth still lands.
+    return PmfStatus::None;
 }
 
 const uint8_t* locateEapol(const uint8_t* frame, uint16_t len, uint16_t& eapolLen) {

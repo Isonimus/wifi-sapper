@@ -87,6 +87,28 @@ uint8_t beaconChannel(const uint8_t* frame, uint16_t len);
  */
 bool beaconIsOpen(const uint8_t* frame, uint16_t len);
 
+/// Whether a beacon's RSN IE advertises Protected Management Frames, and how strongly (ADR-0126). The
+/// tier the hunt acts on is `Required`: an AP that mandates PMF drops any unprotected management frame
+/// claiming a station's address, so a spoofed deauth never forces the reassociation we need there.
+enum class PmfStatus : uint8_t {
+    None = 0,  ///< PMF not advertised (no RSN IE, no RSN Capabilities field, or both MFPR/MFPC clear).
+    Capable,   ///< MFPC set, MFPR clear: PMF supported but optional, so an unprotected deauth still lands.
+    Required,  ///< MFPR set: PMF mandatory; an unprotected deauth is dropped, so the burst is wasted.
+};
+
+/**
+ * @brief The Protected-Management-Frames tier a beacon advertises, from its RSN IE RSN Capabilities field.
+ *
+ * Reads the RSN Information Element (id 48) MFPR (Management Frame Protection Required, bit 6) and MFPC
+ * (Capable, bit 7) bits (adversary:ADR-0153). The field sits past two variable-length cipher/AKM suite
+ * lists, so the walk is length-driven and bounds-checked at every step. Anything it cannot fully decode
+ * (no RSN IE, a minimal RSN IE with no RSN Capabilities field, a truncated or malformed IE) returns
+ * `None`: the undecidable case fails toward "not required", so an armed deauth is still *attempted* (the
+ * unchanged pre-ADR-0126 behaviour) and a legitimate deauth is never wrongly suppressed. Assumes a beacon
+ * the caller has already classified (like beaconChannel/beaconSsid/beaconIsOpen).
+ */
+PmfStatus beaconPmf(const uint8_t* frame, uint16_t len);
+
 /**
  * @brief Pointer to the 6-byte **station** (non-AP) MAC inside @p frame, or nullptr.
  *

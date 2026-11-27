@@ -235,6 +235,50 @@ void test_beacon_channel_wrong_length_is_zero(void) {
     TEST_ASSERT_EQUAL_UINT8(0, beaconChannel(frame.data(), frame.size()));
 }
 
+// beaconPmf reads the RSN IE RSN Capabilities MFPR/MFPC bits so the hunt can suppress a wasted deauth
+// against a PMF-Required AP (ADR-0126). Fail-toward-"not required" on anything undecidable.
+void test_beacon_pmf_required_from_mfpr_bit(void) {
+    std::vector<uint8_t> f = sapper_test::withRsnPmf(buildBeacon(kBssid, "Modern", 6), sapper_test::RsnPmf::Required);
+    TEST_ASSERT_EQUAL(static_cast<int>(PmfStatus::Required), static_cast<int>(beaconPmf(f.data(), f.size())));
+}
+
+void test_beacon_pmf_capable_from_mfpc_only(void) {
+    // MFPC set, MFPR clear: PMF optional, so an unprotected deauth still lands — not the suppressed tier.
+    std::vector<uint8_t> f = sapper_test::withRsnPmf(buildBeacon(kBssid, "Opt", 6), sapper_test::RsnPmf::Capable);
+    TEST_ASSERT_EQUAL(static_cast<int>(PmfStatus::Capable), static_cast<int>(beaconPmf(f.data(), f.size())));
+}
+
+void test_beacon_pmf_none_when_rsn_caps_present_but_no_pmf_bits(void) {
+    // An RSN IE with an RSN Capabilities field that sets neither MFPR nor MFPC: PMF not advertised -> None.
+    std::vector<uint8_t> f = sapper_test::withRsnPmf(buildBeacon(kBssid, "Rsn", 6), sapper_test::RsnPmf::None);
+    TEST_ASSERT_EQUAL(static_cast<int>(PmfStatus::None), static_cast<int>(beaconPmf(f.data(), f.size())));
+}
+
+void test_beacon_pmf_none_when_rsn_caps_field_absent(void) {
+    // A minimal RSN IE that stops before the optional RSN Capabilities field: PMF not advertised -> None
+    // (so the deauth is still attempted), never a read past the element.
+    std::vector<uint8_t> f =
+        sapper_test::withRsnPmf(buildBeacon(kBssid, "Minimal", 6), sapper_test::RsnPmf::None, /*omitCaps=*/true);
+    TEST_ASSERT_EQUAL(static_cast<int>(PmfStatus::None), static_cast<int>(beaconPmf(f.data(), f.size())));
+}
+
+void test_beacon_pmf_none_without_rsn_ie(void) {
+    // No RSN IE at all (WPA1-only or open): undecidable toward "not required" -> None, so deauth is still
+    // attempted (the unchanged behaviour) and a legitimate deauth is never wrongly suppressed (ADR-0126).
+    std::vector<uint8_t> f = buildBeacon(kBssid, "Legacy", 6);
+    TEST_ASSERT_EQUAL(static_cast<int>(PmfStatus::None), static_cast<int>(beaconPmf(f.data(), f.size())));
+}
+
+void test_beacon_pmf_malformed_rsn_ie_is_none(void) {
+    // An RSN IE whose pairwise-suite count claims far more suites than the IE holds must not read past it:
+    // the length-driven walk bails to None rather than over-reading (quality bar §3). Body (8 octets):
+    // version(2) + group suite(4) + pairwise count = 0xFFFF — the count's *4 offset blows past ieLen.
+    std::vector<uint8_t> f = buildBeacon(kBssid, "Bad", 6);
+    const uint8_t rsn[] = {0x30, 0x08, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0xFF, 0xFF};
+    f.insert(f.end(), rsn, rsn + sizeof(rsn));
+    TEST_ASSERT_EQUAL(static_cast<int>(PmfStatus::None), static_cast<int>(beaconPmf(f.data(), f.size())));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_identifies_each_pairwise_message);
@@ -257,5 +301,11 @@ int main(int, char**) {
     RUN_TEST(test_beacon_channel_wrong_length_is_zero);
     RUN_TEST(test_beacon_is_open_reads_the_privacy_bit);
     RUN_TEST(test_beacon_is_open_too_short_frame_is_not_open);
+    RUN_TEST(test_beacon_pmf_required_from_mfpr_bit);
+    RUN_TEST(test_beacon_pmf_capable_from_mfpc_only);
+    RUN_TEST(test_beacon_pmf_none_when_rsn_caps_present_but_no_pmf_bits);
+    RUN_TEST(test_beacon_pmf_none_when_rsn_caps_field_absent);
+    RUN_TEST(test_beacon_pmf_none_without_rsn_ie);
+    RUN_TEST(test_beacon_pmf_malformed_rsn_ie_is_none);
     return UNITY_END();
 }
