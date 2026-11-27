@@ -385,18 +385,24 @@ void HuntEngine::maybeTransmitSolicit(uint32_t nowMs) {
     const uint8_t* sta = defaultSolicitStaMac();
     uint8_t frame[kSolicitFrameBufLen];
 
+    // Build-then-transmit in two statements, never `transmitSolicitFrame(frame, buildX(frame, ...))`:
+    // the builder writes `frame` while another argument reads it, which cppcheck reports as a uninitvar
+    // false positive (the nested form's argument-evaluation order). The split matches the deauth/QoS-Null/
+    // BTM injectors and keeps the write visibly before the read; do not re-nest it.
     // Phase two: the assoc of an in-flight burst, once the inter-frame gap has elapsed. Sending it arms
     // the next whole burst on the solicit cadence (ADR-0110 #2).
     if (solicitAssocPending_) {
         if (!reached(nowMs, solicitAssocDueMs_)) return;  // within the inter-frame gap.
-        transmitSolicitFrame(frame, buildAssocRequest(frame, sizeof(frame), bssid, sta, capturingSsid_));
+        const size_t assocLen = buildAssocRequest(frame, sizeof(frame), bssid, sta, capturingSsid_);
+        transmitSolicitFrame(frame, static_cast<uint16_t>(assocLen));
         solicitAssocPending_ = false;
         solicitDueMs_ = nowMs + config_.solicitIntervalMs;
         return;
     }
     // Phase one: the open-auth of a new burst, once the cadence is due. Arm the assoc for a gap later.
     if (!reached(nowMs, solicitDueMs_)) return;  // within the cadence gap between bursts.
-    transmitSolicitFrame(frame, buildAuthRequest(frame, sizeof(frame), bssid, sta));
+    const size_t authLen = buildAuthRequest(frame, sizeof(frame), bssid, sta);
+    transmitSolicitFrame(frame, static_cast<uint16_t>(authLen));
     solicitAssocDueMs_ = nowMs + config_.solicitInterFrameMs;
     solicitAssocPending_ = true;
 }
