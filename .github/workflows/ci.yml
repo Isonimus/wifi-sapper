@@ -101,14 +101,42 @@ jobs:
   cppcheck:
     name: cppcheck
     runs-on: ubuntu-latest
+    env:
+      # Single source of truth for the pinned analyzer version (ADR-0136). Bumping it is a
+      # deliberate edit that must move in lockstep with the documented local-dev version in the
+      # README's "Building & verifying" section; test/cppcheck-version.test.mjs (the guards job)
+      # machine-checks that the two agree. Pinned because an unpinned `apt-get install cppcheck`
+      # ran whatever the runner image shipped, and a version bump twice red a green build in one
+      # day (a renamed check id, then a new over-approximating check) on code that had not changed.
+      CPPCHECK_VERSION: "2.13.0"
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install cppcheck
-        run: sudo apt-get update && sudo apt-get install -y cppcheck
+      # The prefixed install is cached on the version AND the runner image, so the ~1-2 min compile
+      # is paid only on a first build or a real bump, and an image refresh (new glibc) rebuilds
+      # rather than running a stale binary built against the old C library.
+      - name: Cache cppcheck ${{ env.CPPCHECK_VERSION }}
+        id: cache-cppcheck
+        uses: actions/cache@v4
+        with:
+          path: cppcheck-install
+          key: cppcheck-${{ env.CPPCHECK_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}-${{ env.ImageVersion }}
 
+      # cppcheck ships no official prebuilt Linux binary; a source tag is the one artifact it pins.
+      # Build to a prefix so the installed binary finds its bundled cfg at ../share (ADR-0136).
+      - name: Build cppcheck ${{ env.CPPCHECK_VERSION }} from source
+        if: steps.cache-cppcheck.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$CPPCHECK_VERSION" https://github.com/danmar/cppcheck.git cppcheck-src
+          cmake -S cppcheck-src -B cppcheck-src/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/cppcheck-install"
+          cmake --build cppcheck-src/build -j"$(nproc)"
+          cmake --install cppcheck-src/build
+
+      # Identical flags to `npm run cppcheck` (package.json), so a developer reproduces this verdict
+      # locally with the same analyzer version. Suppress false positives in-source, never by
+      # loosening the gate (ADR-0051).
       - name: Run cppcheck
         run: >
-          cppcheck --std=c++17 --language=c++ --error-exitcode=1
+          cppcheck-install/bin/cppcheck --std=c++17 --language=c++ --error-exitcode=1
           --inline-suppr --suppress=missingIncludeSystem
           -I src src/
