@@ -124,11 +124,14 @@ jobs:
 
       # cppcheck ships no official prebuilt Linux binary; a source tag is the one artifact it pins.
       # Build to a prefix so the installed binary finds its bundled cfg at ../share (ADR-0136).
+      # CMAKE_POLICY_VERSION_MINIMUM=3.5 lets cppcheck 2.13.0's older `cmake_minimum_required` (below
+      # 3.5) configure under the runner's modern CMake (4.x removed compatibility with < 3.5); it
+      # applies 3.5-era policy defaults to cppcheck's own build, it does not change the analyzer.
       - name: Build cppcheck ${{ env.CPPCHECK_VERSION }} from source
         if: steps.cache-cppcheck.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch "$CPPCHECK_VERSION" https://github.com/danmar/cppcheck.git cppcheck-src
-          cmake -S cppcheck-src -B cppcheck-src/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/cppcheck-install"
+          cmake -S cppcheck-src -B cppcheck-src/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_INSTALL_PREFIX="$PWD/cppcheck-install"
           cmake --build cppcheck-src/build -j"$(nproc)"
           cmake --install cppcheck-src/build
 
