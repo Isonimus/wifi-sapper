@@ -117,7 +117,7 @@ jobs:
       # rather than running a stale binary built against the old C library.
       - name: Cache cppcheck ${{ env.CPPCHECK_VERSION }}
         id: cache-cppcheck
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: cppcheck-install
           key: cppcheck-${{ env.CPPCHECK_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}-${{ env.ImageVersion }}
