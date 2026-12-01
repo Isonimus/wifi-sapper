@@ -20,24 +20,37 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `asset` is the hyphenated board token used ONLY in the published versioned
+        # asset names (sapper-<asset>-<ver>-{app,factory}.bin). It differs from `env`
+        # (the PlatformIO env, which must keep its underscores: build dirs, caches, the
+        # web-flasher stable names and web/manifest-<env>.json all key off it) because
+        # M5Burner's firmware-upload form rejects an underscore in the filename, while
+        # it accepts hyphens (M5Stack's own images are hyphenated, e.g.
+        # adversary-cardputer-...). Hyphenating only the versioned assets leaves the
+        # stable-name/Pages path untouched. A board with no underscore sets asset == env.
         include:
           - env: cardputer
+            asset: cardputer
             chip: esp32s3
             boot_offset: '0x0'
             flash_size: 8MB
           - env: m5stickc_plus2
+            asset: m5stickc-plus2
             chip: esp32
             boot_offset: '0x1000'
             flash_size: 8MB
           - env: t_embed
+            asset: t-embed
             chip: esp32s3
             boot_offset: '0x0'
             flash_size: 16MB
           - env: cyd_3248s035c
+            asset: cyd-3248s035c
             chip: esp32
             boot_offset: '0x1000'
             flash_size: 4MB
           - env: atom_echo
+            asset: atom-echo
             chip: esp32
             boot_offset: '0x1000'
             flash_size: 4MB
@@ -84,7 +97,8 @@ jobs:
           mkdir -p dist
 
           # OTA app image: firmware.bin unmodified (an OTA slot install, or the app half of a flash).
-          cp "$build/firmware.bin" "dist/sapper-${{ matrix.env }}-${version}-app.bin"
+          # Published name uses matrix.asset (hyphenated) so M5Burner accepts the upload; see the matrix.
+          cp "$build/firmware.bin" "dist/sapper-${{ matrix.asset }}-${version}-app.bin"
 
           # Full factory image for a fresh esptool / web-flasher install at the chip's base offset. The
           # bootloader offset is per chip family (0x0 S3 / 0x1000 classic ESP32, ADR-0095); the rest is the
@@ -96,7 +110,7 @@ jobs:
           # it at runtime, so force dio in the merged header here. flash-freq is kept from each board's own
           # bootloader (the boards differ), while the brick-critical mode is forced and then guarded below.
           esptool --chip ${{ matrix.chip }} merge-bin \
-            -o "dist/sapper-${{ matrix.env }}-${version}-factory.bin" \
+            -o "dist/sapper-${{ matrix.asset }}-${version}-factory.bin" \
             --flash-mode dio --flash-freq keep --flash-size ${{ matrix.flash_size }} \
             ${{ matrix.boot_offset }} "$build/bootloader.bin" \
             0x8000 "$build/partitions.bin" \
@@ -109,7 +123,7 @@ jobs:
           # Check the image magic (0xE9 — proof the bootloader landed at the expected offset for this chip
           # family) and the flash-mode byte (byte 2 of the header: 2 = dio). A qio header (0x00) hard-bricks
           # the device and image_info does NOT catch it, so refuse to publish a bricking image.
-          factory="dist/sapper-${{ matrix.env }}-${version}-factory.bin"
+          factory="dist/sapper-${{ matrix.asset }}-${version}-factory.bin"
           boot=$(( ${{ matrix.boot_offset }} ))
           magic="$(od -An -tx1 -j "$boot" -N1 "$factory" | tr -d ' ')"
           mode="$(od -An -tx1 -j "$(( boot + 2 ))" -N1 "$factory" | tr -d ' ')"

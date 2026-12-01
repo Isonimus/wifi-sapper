@@ -12,6 +12,10 @@ each `v*` tag, ADR-0095); this file is the curated human narrative. A live docum
 
 ## Unreleased
 
+## 2026-12-01 (v0.5.1)
+
+- **Published factory and app images now use hyphens, not underscores, in their versioned names, so they upload to M5Burner without a manual rename.** M5Stack's M5Burner upload form rejects a filename with an underscore, so boards whose PlatformIO env carries one (`m5stickc_plus2`, `t_embed`, `cyd_3248s035c`, `atom_echo`) produced release assets like `sapper-m5stickc_plus2-v0.5.0-factory.bin` that had to be renamed by hand before upload. The release workflow now emits the versioned assets with a hyphenated board token (`sapper-m5stickc-plus2-...`), matching M5Stack's own convention (e.g. `adversary-cardputer-...`). Only the published versioned names changed: the web-flasher stable names, the per-board web manifests, and the GitHub Pages deploy still key off the underscored env, so the one-click web flasher is untouched. No firmware behaviour changed; the image bytes are identical to v0.5.0 (the v0.5.0 images boot and run, verified on a real Cardputer and M5StickC Plus2 via the web flasher). This is a release-infrastructure fix only.
+
 ## 2026-11-28 (v0.5.0)
 
 - **CI now runs a pinned, built-from-source cppcheck instead of whatever the runner ships, so static analysis is reproducible.** The static-analysis gate used to install cppcheck with `apt`, so a runner-image refresh silently bumped the analyzer; twice in one day a cppcheck version change (a renamed check, then a new over-cautious one) turned a green build red on code that had not changed. CI now builds a pinned **cppcheck 2.13.0** from source (cached, so the compile is paid only on a first build or a real bump), the same version to install locally, and a new `npm run cppcheck` runs the identical check on your machine. The pinned version lives in one place in the workflow, a bump is a deliberate edit, and a test fails the build if the CI pin and the documented local version ever drift apart (ADR-0136, superseding the apt step of ADR-0051).
