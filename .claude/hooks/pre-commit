@@ -3,18 +3,19 @@
 #
 # A linter nobody runs is another convention resting on memory, which is the failure this
 # project exists to fix. This hook makes the checks mechanical: no green corpus, no commit.
-# A CI lane would be the backstop for clones without the hook installed — none is wired yet
-# (tracked in LEDGER.md; the same gap leaves the ADR-0049 artifact-privacy scan hook-only until
-# then, so a clone that skips /init-method is unguarded).
+# A CI job running the same checks is the backstop for clones without the hook installed.
+#
+# This file is vendored and `/init-method --update` overwrites it, so a repo's own commit-time
+# check never goes here: it goes in scripts/pre-commit-local.sh, which step 5 runs
+# (stele:ADR-0034).
 #
 # Install: ln -sf ../../.claude/hooks/pre-commit .git/hooks/pre-commit
 # (/init-method does this; see stele:ADR-0003. Do NOT install on a linter-red corpus — fix the
 #  reds first, or every commit is blocked. See LEDGER.)
+# Where the `pre-commit` framework owns that slot, /init-method composes an entry that runs
+# this file instead (stele:ADR-0008, stele:ADR-0029), so both shapes check the same commit.
 #
-# Bypass in a genuine emergency with `git commit --no-verify` — but nothing else catches it: no CI
-# is wired yet (LEDGER.md), so a bypass (or a pathspec-limited `git commit -- <path>`, which commits
-# working-tree content this index-based hook cannot pre-see) is unguarded until a CI/pre-push backstop
-# exists.
+# Bypass in a genuine emergency with `git commit --no-verify`; CI still catches it.
 
 set -e
 
@@ -62,7 +63,7 @@ fi
 # The commit's own checkers, not the working tree's (stele:ADR-0018) — grading a commit with a
 # linter it does not contain is the same defect one turn removed. No fallback to the
 # working copy: a silent fallback is the thing this hook exists to remove.
-for checker in lint-docs.mjs build-index.mjs check-immutable.mjs; do
+for checker in lint-docs.mjs build-index.mjs check-immutable.mjs check-governs.mjs; do
   if [ ! -f "$staged/scripts/$checker" ]; then
     echo "pre-commit: scripts/$checker is not in the commit — cannot check it against itself." >&2
     echo "            Stage the vendored checker, or run /init-method --update." >&2
@@ -83,21 +84,17 @@ if git rev-parse --verify --quiet HEAD >/dev/null; then
   node "$staged/scripts/check-immutable.mjs" HEAD "$tree"
 fi
 
-# 4. Repo-specific (ADR-0049, not a stele checker): on-air artifacts must carry no real BSSID or
-#    MAC-derived SoftAP name. Runs the COMMITTED scanner against the COMMITTED artifacts (extracted
-#    into $staged like the three checks above), NOT the working tree — a staged-real /
-#    working-tree-clean split would otherwise slip a real identifier past it (stele:ADR-0018; this
-#    corrects ADR-0049's original working-tree scan — see its 2026-09-21 amendment). Artifacts are
-#    extracted here rather than added to the $paths list above, so that list stays equal to the
-#    linter's read-set. PNG/binary artifacts are a known unscannable gap (redaction at the verify
-#    source is the fix, tracked in LEDGER.md). `npm run check:artifact-privacy` scans the working
-#    tree for interactive use.
-if git cat-file -e "$tree:artifacts" 2>/dev/null; then
-  if [ ! -f "$staged/scripts/check-artifact-privacy.mjs" ]; then
-    echo "pre-commit: scripts/check-artifact-privacy.mjs is not in the commit — cannot guard artifacts." >&2
-    echo "            Stage the guard, or run /init-method --update." >&2
-    exit 1
-  fi
-  git archive "$tree" -- artifacts | tar -x -C "$staged"
-  node "$staged/scripts/check-artifact-privacy.mjs" "$staged"
+# 4. Every glob an in-force decision governs still matches a tracked file (stele:ADR-0030).
+#    It reads names from the tree it is given, never from $staged, which holds the records
+#    and not the source files they govern.
+node "$staged/scripts/check-governs.mjs" "$tree"
+
+# 5. The repo's own commit-time check, if the commit carries one (stele:ADR-0034). The committed
+#    copy runs, for the reason the checkers above do. It gets the tree to grade and the
+#    extraction holding the committed scripts/, and extracts anything else it reads from the
+#    tree itself, so it never widens the read scope above. Last, so it never hides their report.
+#    `-L` as well as `-f`: a committed symlink pointing outside the extraction dangles here, and
+#    `-f` alone would skip it without a word; this way `sh` runs it and fails loud.
+if [ -f "$staged/scripts/pre-commit-local.sh" ] || [ -L "$staged/scripts/pre-commit-local.sh" ]; then
+  sh "$staged/scripts/pre-commit-local.sh" "$tree" "$staged"
 fi
