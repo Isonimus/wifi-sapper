@@ -2,13 +2,19 @@
  * @file wpasec_response.h
  * @brief Pure, host-tested classification of wpa-sec's upload response (ADR-0017 decision #2, ADR-0076).
  *
- * wpa-sec replies with hcxpcapngtool's verbose summary. The success signal is not the presence of a
- * label — hcx always prints "EAPOL pairs written to 22000 hash file...: N" and "PMKID(s) written to
- * 22000 hash file...: N" whether N is 0 or not — but the **count**. Classifying on the label alone
- * false-accepts a 0-result upload (fail-open: deleting a capture wpa-sec extracted nothing from). So
- * this parses the number after any "written to 22000 hash file" line and accepts only when a count is
- * >= 1; a duplicate is terminal success; everything else (including "No valid handshakes/PMKIDs
- * found" and all-zero counts) is Rejected — kept and retried, never assumed success (quality bar §3).
+ * wpa-sec replies with hcxpcapngtool's verbose summary, and that summary's wording is not stable across
+ * hcx versions, so the classifier recognizes two EAPOL success shapes (ADR-0138):
+ *   - legacy: "EAPOL pairs written to 22000 hash file...: N" (and the sibling "PMKID(s) written to 22000
+ *     hash file...: N"), where hcx prints the label whether N is 0 or not, so success is the **count**
+ *     (>= 1), never the label's presence — classifying on the label alone false-accepts a 0-result upload;
+ *   - hcxpcapngtool 6.x: "EAPOL pairs (total)......: N" (the legacy "...written to 22000 hash file" EAPOL
+ *     line is gone; sibling adversary measured this on wpa-sec.stanev.org:443, 2026-12-16, hcx 6.3.5), also
+ *     count-based (>= 1).
+ * The 6.x PMKID success is instead a presence marker, "PMKID written to 22000 hash file" (no inline
+ * count), which hcx emits only when it wrote >= 1 PMKID and never for zero, so presence is a valid accept
+ * there (ADR-0138); it is distinct from the legacy count-bearing "PMKID(s) written to 22000 hash file...: N".
+ * A duplicate is terminal success; everything else (including "No valid handshakes/PMKIDs found", all-zero
+ * counts, and a truncated read) is Rejected — kept and retried, never assumed success (quality bar §3).
  *
  * The classifier is **streaming** (ADR-0076): it consumes the reply in arbitrary chunks and reaches its
  * verdict with O(1) state, holding no buffer sized to the response. This is why: on the no-PSRAM
@@ -41,9 +47,10 @@ struct TokenMatcher {
     bool feed(char c);             ///< true when the token completes at this byte.
     void reset() { matched = 0; }
 
-    /// Fixed cap for the failure table; the two call-site tokens are compile-time literals well under it
-    /// (asserted at the ctor call sites). It bounds the per-matcher state so nothing scales with the reply.
-    static constexpr size_t kMaxToken = 32;
+    /// Fixed cap for the failure table; the call-site tokens are compile-time literals under it (asserted
+    /// at the ctor call sites, the longest being the 32-char "PMKID written to 22000 hash file"). It bounds
+    /// the per-matcher state so nothing scales with the reply.
+    static constexpr size_t kMaxToken = 40;
     const char* token = nullptr;
     size_t len = 0;
     size_t failure[kMaxToken] = {};
@@ -57,10 +64,11 @@ struct TokenMatcher {
  * size (`feed`), then read the verdict (`result`). O(1) state: two fixed-token matchers, a tiny per-line
  * count state machine, and a bounded integer accumulator — no buffer proportional to the reply.
  *
- * Contract (identical to the whole-string form, ADR-0017 #2): Duplicate on "already in database"
- * (outranks Accepted when both appear, in any order), Accepted on a "written to 22000 hash file" line
- * whose count parses >= 1, everything else Rejected. Duplicate is terminal (`terminal()` true once seen,
- * so a reader may stop early); Accepted is only latched, never terminal, so a later dedup line still wins.
+ * Contract (ADR-0017 #2, extended by ADR-0138): Duplicate on "already in database" (outranks Accepted
+ * when both appear, in any order); Accepted on any of a "written to 22000 hash file" line or an
+ * "EAPOL pairs (total)" line whose count parses >= 1, or the presence of the 6.x "PMKID written to 22000
+ * hash file" marker; everything else Rejected. Duplicate is terminal (`terminal()` true once seen, so a
+ * reader may stop early); Accepted is only latched, never terminal, so a later dedup line still wins.
  */
 class WpaSecResponseClassifier {
 public:
@@ -83,7 +91,9 @@ private:
     enum class WrittenState { Scanning, AfterLabel, ReadingCount };
 
     detail::TokenMatcher dupMatcher_;      ///< matches "already in database" anywhere (outranks, terminal).
-    detail::TokenMatcher writtenMatcher_;  ///< matches "written to 22000 hash file" to open a count scan.
+    detail::TokenMatcher writtenMatcher_;  ///< legacy "written to 22000 hash file" label: opens a count scan.
+    detail::TokenMatcher pairsTotalMatcher_;  ///< hcx 6.x "EAPOL pairs (total)" label: opens a count scan (ADR-0138).
+    detail::TokenMatcher pmkidMatcher_;    ///< hcx 6.x "PMKID written to 22000 hash file" presence accept (ADR-0138).
     WrittenState writtenState_ = WrittenState::Scanning;
     unsigned countValue_ = 0;              ///< the digit run after a matched label (bounded; only >= 1 matters).
     bool duplicate_ = false;
