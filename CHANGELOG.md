@@ -10,7 +10,7 @@ each `v*` tag, ADR-0095); this file is the curated human narrative. A live docum
 
 ---
 
-## Unreleased
+## 2026-12-19 (v0.5.2)
 
 - **A captured handshake can no longer be silently lost to a stray later frame on a busy or solicit-armed target.** The capture core keeps only the latest first and second handshake messages for the target, and checks they belong to one exchange at upload time, not when they arrive. So a good pair could form and then, inside the same brief interval before the capture was drained, a second client's second message (or a first message the clientless-PMKID solicitation elicited from the access point to our own spoofed address) would overwrite a half and flip the already-valid capture back to invalid: no bad upload resulted, but the handshake was quietly discarded and the hunt kept going as if nothing had been caught. Once a valid pair forms, both halves are now frozen for the rest of the capture window, so a late stray frame cannot clobber it; a still-incomplete capture keeps accumulating as before. Affects only what gets kept, not what gets uploaded (slice-0144, ADR-0143; ports the sibling Adversary v0.13.3 item (b), broadened to cover the solicited-first-message case).
 
