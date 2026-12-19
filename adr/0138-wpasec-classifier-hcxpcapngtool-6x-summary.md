@@ -78,3 +78,14 @@ no-heap streaming decision both still hold.
 - If wpa-sec ever drops the old `written to 22000 hash file` label entirely across all mirrors, that path
   becomes dead and may be removed then; dual-format support is cheap enough that no deferral is tracked for
   it now.
+
+## Amendment — 2026-12-19: on-air re-confirmation done
+
+The owed Sapper on-air re-confirmation ran tethered on the M5StickC Plus2 (firmware from branch
+`fix/adversary-capture-ports`). A real 4-way handshake was captured, queued, drained in an STA window, and
+the live `wpa-sec.stanev.org` server's response was classified **Accepted** by the streaming classifier
+(`[UPLOAD] wpa-sec result=accepted`), confirming the 6.x format is handled against the current server, not
+only host fixtures. Evidence (redacted per ADR-0049): `artifacts/0139-wpasec-hcx6-onair.txt`. The LEDGER
+`[audit]` item that tracked this is closed. `markSubmitted`/gate-C fire as an internal consequence of the
+Accepted terminal (§4 #30/#35) and are not separately logged in a shipped build; the Accepted verdict is
+the observable proof of the fix this ADR made.

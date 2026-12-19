@@ -1,0 +1,37 @@
+# On-air re-confirmation of the hcxpcapngtool 6.x wpa-sec classifier (ADR-0138, slice-0139).
+# Board: M5StickC Plus2 (env m5stickc_plus2), tethered, firmware from branch
+# fix/adversary-capture-ports (commit e694651). Date: 2026-12-19.
+# All four TX arms were operator-armed for the run (deauth, PMKID solicit, QoS-Null, BTM).
+# A real 4-way handshake was captured, queued, drained in an STA window, and the live
+# wpa-sec.stanev.org server's response was classified Accepted by the streaming classifier
+# (the ADR-0138 fix). Bystander identifiers redacted per ADR-0049 / §4 #25:
+# BSSID -> xx:xx:xx:xx:xx:xx, SSID -> <redacted-ssid>, SoftAP name -> Sapper-XXXX.
+
+# -- boot: clean, arms engaged, first sync --
+[STATE] phase=station_connect heap_free=159504 heap_max=2064372 disp=240x135
+[STATE] phase=time_sync heap_free=114240 heap_max=2064372 disp=240x135
+[STATE] phase=ready heap_free=113612 heap_max=2064372 disp=240x135
+[SCREEN] enabled (status HUD + live hunt + cracked toast)
+[DEAUTH] ARMED - deauthing discovered APs to force handshakes (authorized use only)
+[SOLICIT] ARMED - soliciting clientless PMKIDs from captured APs (authorized use only)
+[QOSNULL] ARMED - stimulating observed clients of captured APs (authorized use only)
+[BTM] ARMED - steering clients of PMF-required captured APs (experimental; authorized use only)
+[HUNT] discovering channels=1-13 (shipped hunt+upload+sync loop)
+[SYNC] download ok bytes=1939 lines=38
+[SYNC] outcome ok=1 first=0 downloaded=38 new=0 malformed=0 overflow=0 storeError=0 fetch=0
+
+# -- a real 4-way handshake captured and queued --
+[CAPTURE] essid='<redacted-ssid>' bssid=xx:xx:xx:xx:xx:xx
+[LED] status=captured
+
+# -- STA upload window: drained to the live wpa-sec server, classified Accepted --
+[BATT] mv=3824 level=MID
+[LED] status=working
+[UPLOAD] wpa-sec result=accepted bytes=1141
+[LED] status=hunting
+
+# -- end-of-run TX tallies: all injectors on air, zero failures, no [FATAL] --
+[DEAUTH] txOk=540 txFail=0 capturing=1
+[SOLICIT] txOk=850 txFail=0 capturing=1
+[QOSNULL] txOk=350 txFail=0 capturing=1
+[BTM] txOk=4 txFail=0 capturing=1
