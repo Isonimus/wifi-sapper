@@ -52,7 +52,14 @@ bool extractPmkidFromEapol(const uint8_t* eapol, uint16_t eapolLen, uint8_t out[
             keyData[i + 2] == kKdeOui0 && keyData[i + 3] == kKdeOui1 &&
             keyData[i + 4] == kKdeOui2 && keyData[i + 5] == kKdeType) {
             std::memcpy(out, keyData + i + kKdeValueOffset, kPmkidLen);
-            return true;
+            // Reject an all-zero PMKID: some APs advertise a well-formed PMKID KDE in M1 whose 16-byte
+            // value is all zeros, a placeholder rather than a real PMKID. Emitting it would be a
+            // syntactically valid but uncrackable WPA*01 hashline, so treat it as "no PMKID" (a real PMKID
+            // is never all-zero). ADR-0110; ports the sibling adversary v0.13.3 pmkid_utils all-zero guard.
+            for (uint8_t b = 0; b < kPmkidLen; ++b) {
+                if (out[b] != 0) return true;
+            }
+            return false;
         }
         // Advance past this element (tag + len header + its value). A zero-length element advances
         // by exactly 2, so the walk never stalls and never desyncs: a prior `len==0 -> ++i` special

@@ -74,6 +74,33 @@ void test_extracts_pmkid_from_m1(void) {
     TEST_ASSERT_EQUAL_UINT8_ARRAY(kPmkid, out, kPmkidLen);
 }
 
+void test_rejects_all_zero_pmkid(void) {
+    // Some APs advertise a well-formed PMKID KDE whose 16-byte value is all zeros (an M1 placeholder, not a
+    // real PMKID). It must be rejected so no uncrackable WPA*01 line is ever emitted (slice-0140, ADR-0110).
+    const uint8_t kAllZero[16] = {0};
+    uint8_t kde[22];
+    const uint16_t kdeLen = makePmkidKde(kde, kAllZero);
+    uint8_t frame[256];
+    const uint16_t frameLen = buildM1(frame, kde, kdeLen);
+
+    uint8_t out[kPmkidLen];
+    TEST_ASSERT_FALSE(extractPmkidFromEapol(frame, frameLen, out));
+}
+
+void test_accepts_pmkid_with_single_nonzero_byte(void) {
+    // Boundary: a single non-zero byte (here the last) makes it a real PMKID, not an all-zero placeholder.
+    uint8_t pmkid[16] = {0};
+    pmkid[15] = 0x01;
+    uint8_t kde[22];
+    const uint16_t kdeLen = makePmkidKde(kde, pmkid);
+    uint8_t frame[256];
+    const uint16_t frameLen = buildM1(frame, kde, kdeLen);
+
+    uint8_t out[kPmkidLen];
+    TEST_ASSERT_TRUE(extractPmkidFromEapol(frame, frameLen, out));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(pmkid, out, kPmkidLen);
+}
+
 void test_finds_pmkid_after_another_element(void) {
     // A benign element (tag 0x30, len 4) precedes the PMKID KDE: the walk must skip it and still land.
     uint8_t keyData[40];
@@ -166,6 +193,8 @@ void test_null_arguments_return_false(void) {
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_extracts_pmkid_from_m1);
+    RUN_TEST(test_rejects_all_zero_pmkid);
+    RUN_TEST(test_accepts_pmkid_with_single_nonzero_byte);
     RUN_TEST(test_finds_pmkid_after_another_element);
     RUN_TEST(test_finds_pmkid_after_zero_length_element);
     RUN_TEST(test_no_pmkid_when_kde_absent);

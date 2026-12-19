@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "net/handshake_collector.h"
+#include "net/pmkid_solicit.h"  // defaultSolicitStaMac(): a solicited M1 must not arm the deauth pause (ADR-0141).
 
 #include "../support/frame_builders.h"
 
@@ -191,6 +192,60 @@ void test_matched_client_and_replay_is_wpasec_valid(void) {
     TEST_ASSERT_TRUE(c.isWpaSecValid());
 }
 
+// ADR-0143 pair write-once: once a genuine M1/M2 pair is held (isWpaSecValid), a later M2 from a
+// DIFFERENT station must not overwrite the good M2 and flip the capture back to invalid. Before the
+// fix the store was unconditional, so the late mismatched M2 clobbered slot 1 and isWpaSecValid went
+// false (fail-before); the freeze drops it and the capture survives (pass-after). This is the lost-
+// good-capture race between the driver-task store and the app-task validity read.
+void test_late_mismatched_m2_does_not_clobber_a_formed_pair(void) {
+    HandshakeCollector c(kBssid);
+    ingestVec(c, buildBeacon(kBssid, "TargetNet"));
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM1, true, 0, /*replay=*/7));
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM2, false, 0, /*replay=*/7));
+    TEST_ASSERT_TRUE(c.isWpaSecValid());  // a good pair is in hand.
+
+    // A second client's M2 arrives before the app task drains: it must be dropped, not stored.
+    ingestVec(c, buildEapol(kBssid, kOtherClient, sapper_test::kKeyInfoM2, false, 0, /*replay=*/3));
+    TEST_ASSERT_TRUE(c.isWpaSecValid());  // the good pair survives.
+
+    // A same-station M2 with a different replay counter is likewise dropped (a different exchange).
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM2, false, 0, /*replay=*/9));
+    TEST_ASSERT_TRUE(c.isWpaSecValid());
+}
+
+// ADR-0143 pair write-once (the Sapper's solicit-path broadening, ADR-0110): once a real client's pair
+// is held, a later M1 the clientless-PMKID solicit elicited — addressed to our own spoofed STA
+// (defaultSolicitStaMac) — must not overwrite the real M1 and break the pair. Locking M2 alone (the
+// sibling's framing) would miss this; the freeze covers both slots. Before the fix the solicited M1
+// clobbered slot 0 and isWpaSecValid went false (fail-before).
+void test_solicited_m1_does_not_clobber_a_formed_pair(void) {
+    HandshakeCollector c(kBssid);
+    ingestVec(c, buildBeacon(kBssid, "TargetNet"));
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM1, true, 0, /*replay=*/7));
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM2, false, 0, /*replay=*/7));
+    TEST_ASSERT_TRUE(c.isWpaSecValid());
+
+    // A solicited M1 to our spoofed STA (our own probe's answer, a different station): dropped.
+    ingestVec(c, buildEapol(kBssid, defaultSolicitStaMac(), sapper_test::kKeyInfoM1, true, 0, /*replay=*/2));
+    TEST_ASSERT_TRUE(c.isWpaSecValid());  // the real M1 is untouched.
+}
+
+// ADR-0143: the freeze engages ONLY on a formed pair, so the ADR-0115 open-window accumulation is
+// preserved. A mispaired M1/M2 (different stations) is NOT a pair, so slots stay writable; the matching
+// M2 then completes the pair. Guards against over-freezing on mere M2 presence.
+void test_matching_m2_completes_a_mispair_before_the_freeze_engages(void) {
+    HandshakeCollector c(kBssid);
+    ingestVec(c, buildBeacon(kBssid, "TargetNet"));
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM1, true, 0, /*replay=*/7));
+    // An ambient client's M2 lands first: M1(kClient)/M2(kOtherClient) is a mispair, not valid.
+    ingestVec(c, buildEapol(kBssid, kOtherClient, sapper_test::kKeyInfoM2, false, 0, /*replay=*/7));
+    TEST_ASSERT_FALSE(c.isWpaSecValid());  // mispair: the window is still open.
+
+    // The real client's M2 then arrives and must overwrite the mispaired slot (the freeze is not armed).
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM2, false, 0, /*replay=*/7));
+    TEST_ASSERT_TRUE(c.isWpaSecValid());  // the pair now forms.
+}
+
 void test_retarget_clears_and_aims_at_a_new_bssid(void) {
     // The endless hunt re-uses one collector across its round-robin, re-targeting between APs
     // (ADR-0015). A frame for the old target after retarget must be dropped, and one for the new
@@ -217,6 +272,71 @@ void test_retarget_clears_and_aims_at_a_new_bssid(void) {
     TEST_ASSERT_EQUAL_STRING("SecondNet", c.handshake().ssid);
 }
 
+void test_in_flight_msg_seq_moves_on_m1_and_m3_only(void) {
+    // The clockless post-M1 deauth-pause seam (ADR-0141, §4 #58): inFlightMsgSeq() bumps only on an M1 or
+    // M3 for the target — the in-flight messages whose arrival means the four-way is live and a continued
+    // deauth burst would sever it. A beacon, a non-EAPOL data frame, an M2, an M4, and any frame for a
+    // different BSSID must leave it unchanged, or the engine would pause deauth on the wrong signal.
+    HandshakeCollector c(kBssid, 6);
+    TEST_ASSERT_EQUAL_UINT32(0, c.inFlightMsgSeq());
+
+    ingestVec(c, buildBeacon(kBssid, "TargetNet"));
+    TEST_ASSERT_EQUAL_UINT32(0, c.inFlightMsgSeq());  // a beacon is not an in-flight message.
+
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM1, true));
+    TEST_ASSERT_EQUAL_UINT32(1, c.inFlightMsgSeq());  // M1: four-way started.
+
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM2, false));
+    TEST_ASSERT_EQUAL_UINT32(1, c.inFlightMsgSeq());  // M2: by here the pair is captured, no bump.
+
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM3, true));
+    TEST_ASSERT_EQUAL_UINT32(2, c.inFlightMsgSeq());  // M3: still in flight, re-arm the pause.
+
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM4, false));
+    TEST_ASSERT_EQUAL_UINT32(2, c.inFlightMsgSeq());  // M4: the exchange is done, no bump.
+
+    // A frame for a different BSSID is dropped by the target filter, so it never bumps the counter — the
+    // "target only" scope falls out of matchesTarget (ADR-0141: no extra scoping needed).
+    ingestVec(c, buildEapol(kOther, kClient, sapper_test::kKeyInfoM1, true));
+    TEST_ASSERT_EQUAL_UINT32(2, c.inFlightMsgSeq());
+}
+
+void test_solicited_m1_to_our_spoofed_sta_does_not_arm_the_pause(void) {
+    // ADR-0141 (the spoofed-STA distinction adversary:ADR-0245 names): an M1 WE elicited via the clientless
+    // PMKID solicit is addressed to our own spoofed STA (defaultSolicitStaMac), not to a real client
+    // reassociating. It must NOT bump inFlightMsgSeq(), or a co-armed solicit (cadence == postM1ListenMs by
+    // default) would re-arm the deauth pause every burst and starve deauth for the whole window. A real
+    // client's M1 still bumps it.
+    HandshakeCollector c(kBssid, 6);
+
+    // An M1 addressed to our spoofed solicit STA: our own probe's answer, not a client — no bump.
+    ingestVec(c, buildEapol(kBssid, defaultSolicitStaMac(), sapper_test::kKeyInfoM1, true));
+    TEST_ASSERT_TRUE(c.has(HandshakeMessage::M1));  // still stored (it can carry a PMKID to capture)...
+    TEST_ASSERT_EQUAL_UINT32(0, c.inFlightMsgSeq());  // ...but it does not pause deauth.
+
+    // A real client's M1 does bump it.
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM1, true));
+    TEST_ASSERT_EQUAL_UINT32(1, c.inFlightMsgSeq());
+}
+
+void test_in_flight_msg_seq_zeroes_on_retarget_and_reset(void) {
+    // A fresh window must start with no in-flight message seen (ADR-0141), so a stale M1 under a previous
+    // target cannot leave the pause armed for the next one.
+    HandshakeCollector c(kBssid, 6);
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM1, true));
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM3, true));
+    TEST_ASSERT_EQUAL_UINT32(2, c.inFlightMsgSeq());
+
+    c.reset();
+    TEST_ASSERT_EQUAL_UINT32(0, c.inFlightMsgSeq());
+
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM1, true));
+    TEST_ASSERT_EQUAL_UINT32(1, c.inFlightMsgSeq());
+
+    c.retarget(kOther, 11);
+    TEST_ASSERT_EQUAL_UINT32(0, c.inFlightMsgSeq());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_collects_wpasec_valid_ignoring_foreign);
@@ -231,7 +351,13 @@ int main(int, char**) {
     RUN_TEST(test_mismatched_client_m1_m2_is_not_wpasec_valid);
     RUN_TEST(test_mismatched_replay_m1_m2_is_not_wpasec_valid);
     RUN_TEST(test_matched_client_and_replay_is_wpasec_valid);
+    RUN_TEST(test_late_mismatched_m2_does_not_clobber_a_formed_pair);
+    RUN_TEST(test_solicited_m1_does_not_clobber_a_formed_pair);
+    RUN_TEST(test_matching_m2_completes_a_mispair_before_the_freeze_engages);
     RUN_TEST(test_reset_clears_but_keeps_target);
     RUN_TEST(test_retarget_clears_and_aims_at_a_new_bssid);
+    RUN_TEST(test_in_flight_msg_seq_moves_on_m1_and_m3_only);
+    RUN_TEST(test_solicited_m1_to_our_spoofed_sta_does_not_arm_the_pause);
+    RUN_TEST(test_in_flight_msg_seq_zeroes_on_retarget_and_reset);
     return UNITY_END();
 }

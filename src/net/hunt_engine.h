@@ -65,6 +65,13 @@ struct HuntConfig {
     /// 4-way handshake we want only completes *after* it does, so this leaves a listen gap rather
     /// than deauthing continuously. Architecture-derived, not yet a measurement (LEDGER, like dwell).
     uint32_t deauthIntervalMs = 2000;
+    /// Post-M1/M3 deauth listen window (ADR-0141): when an M1 or M3 for the target arrives, the armed
+    /// deauth burst is suppressed for this long so the induced four-way can complete, rather than our own
+    /// burst kicking the client in the M1->M2 gap and nullifying it. Composes with deauthIntervalMs (it
+    /// defers a due burst, it does not alter the cadence). The sibling's measured as-built
+    /// (adversary:ADR-0245): ample for a normal four-way, well under the default cadence. Tuning deferred
+    /// (LEDGER), like dwell/settle/deauth-cadence.
+    uint32_t postM1ListenMs = 1500;
     /// Cadence of the clientless-PMKID solicit burst during Capturing when the solicit arm is set and a
     /// transmitter is present (ADR-0110 #2). Each burst is the blind pair (open-auth, then the association
     /// request an inter-frame gap later). Carried from the sibling's measured as-built ~1500 ms
@@ -256,7 +263,10 @@ private:
     /// registry's fallback (ADR-0013 decision #3). Returns whether the radio accepted the channel.
     bool retuneTo(uint8_t channel);
     /// While Capturing and armed, transmit one broadcast deauth+disassoc burst at the current target
-    /// once the cadence is due (ADR-0029 #1). A no-op when the transmitter is null (disarmed).
+    /// once the cadence is due (ADR-0029 #1). A no-op when the transmitter is null (disarmed). Suppressed
+    /// during the post-M1/M3 listen window (ADR-0141, §4 #58): an inbound M1/M3 for the target (detected
+    /// via the collector's clockless inFlightMsgSeq() edge) arms a pause so our own burst cannot sever the
+    /// four-way it induced. The pause composes with the cadence, it does not alter deauthDueMs_.
     void maybeTransmitDeauth(uint32_t nowMs);
     /// Build (pure) and transmit one broadcast frame of @p subtype at @p bssid; tally the outcome.
     void transmitDeauthFrame(ManagementSubtype subtype, const uint8_t bssid[6]);
@@ -334,6 +344,8 @@ private:
     size_t targetCount_ = 0;        // snapshot of registry.count() at discovery's end; the frozen capture pool.
     uint8_t parkedChannel_ = 0;     // the channel the radio last accepted.
     uint32_t deauthDueMs_ = 0;      // next-burst deadline while Capturing (armed); wrap-safe via reached().
+    uint32_t pauseDeauthUntil_ = 0; // deauth suppressed until here after an inbound M1/M3 (ADR-0141); wrap-safe.
+    uint32_t lastInFlightMsgSeq_ = 0;  // last collector inFlightMsgSeq() seen; an edge arms the pause (ADR-0141).
     uint32_t deauthTxOk_ = 0;       // deauth/disassoc frames the seam accepted.
     uint32_t deauthTxFail_ = 0;     // deauth/disassoc frames the seam rejected.
     char capturingSsid_[33] = {0};  // the current target's SSID, copied at retarget for the solicit assoc.

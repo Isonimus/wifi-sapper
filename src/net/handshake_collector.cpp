@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "net/pmkid.h"
+#include "net/pmkid_solicit.h"  // defaultSolicitStaMac(): exclude our own solicited M1 from the deauth-pause trigger (ADR-0141).
 
 namespace sapper {
 namespace {
@@ -129,7 +130,33 @@ void HandshakeCollector::ingest(const uint8_t* frame, uint16_t len) {
 
     const int slot = messageSlot(identifyMessage(eapol, eapolLen));
     if (slot < 0) return;  // EAPOL, but not one of the four pairwise messages.
+
+    // Pair write-once (ADR-0143): once the stored M1 and M2 form a wpa-sec-valid pair, freeze both
+    // slots. The collector keeps only the latest M1/M2 (ADR-0009) and isWpaSecValid() is read on the
+    // app task (ADR-0115) while frames keep overwriting slots on the driver task — so without this a
+    // later mismatched M2 (a second client's, or a different replay) or a solicited M1 addressed to our
+    // spoofed STA (ADR-0110) could clobber a good half and flip an already-valid capture back to invalid
+    // inside one tick, losing the handshake before the app task drains it. M3/M4 are never frozen (not
+    // the upload gate; a later one is harmless). The freeze engages only on a formed pair, so a mispair
+    // (the ADR-0115 open window) still accumulates until the matching half lands. m1m2FormPair reads the
+    // stored pair here (bounded, allocation-free), the same class of read ADR-0141 already does (§4 #8/#10).
+    if ((slot == 0 || slot == 1) && m1m2FormPair(handshake_)) return;
+
     store(handshake_.msg[slot], frame, len);
+    // Arm the post-M1 deauth pause (ADR-0141): M1 (slot 0) and M3 (slot 2) are the in-flight messages
+    // whose arrival means the four-way is live, so a continued deauth burst now would sever it. Bump the
+    // clockless counter the engine reads app-task side; M2 (slot 1) and M4 (slot 3) do not (by M2 the pair
+    // is captured, by M4 the exchange is done). No clock here: ingest() runs in the driver callback (§4 #10).
+    // Exclude an M1/M3 addressed to our own spoofed solicit STA (ADR-0110): that M1 is one WE elicited, not
+    // a real client reassociating, so pausing deauth for it would let a co-armed solicit (whose cadence
+    // equals postM1ListenMs by default) re-arm the pause every burst and starve deauth for the whole
+    // window. Only a real client's M1/M3 should pause deauth. This is the spoofed-STA distinction
+    // adversary:ADR-0245 names; M3 never reaches our STA (we never send M2) but is filtered uniformly.
+    if (slot == 0 || slot == 2) {
+        const uint8_t* sta = stationMac(frame, len);
+        const bool toSolicitSta = sta != nullptr && std::memcmp(sta, defaultSolicitStaMac(), kMacLen) == 0;
+        if (!toSolicitSta) ++inFlightMsgSeq_;
+    }
 }
 
 void HandshakeCollector::reset() {
@@ -140,12 +167,14 @@ void HandshakeCollector::reset() {
     std::memcpy(fresh.bssid, handshake_.bssid, sizeof(fresh.bssid));
     fresh.channel = handshake_.channel;
     handshake_ = fresh;
+    inFlightMsgSeq_ = 0;  // a fresh window: no in-flight message seen yet (ADR-0141).
 }
 
 void HandshakeCollector::retarget(const uint8_t targetBssid[6], uint8_t channel) {
     handshake_ = CapturedHandshake{};
     std::memcpy(handshake_.bssid, targetBssid, sizeof(handshake_.bssid));
     handshake_.channel = channel;
+    inFlightMsgSeq_ = 0;  // a fresh target: no in-flight message seen yet (ADR-0141).
 }
 
 }  // namespace sapper

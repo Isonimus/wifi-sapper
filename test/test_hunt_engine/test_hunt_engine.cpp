@@ -467,6 +467,146 @@ void test_deauth_only_while_capturing_and_stops_once_captured(void) {
     TEST_ASSERT_EQUAL_UINT32(1, observer.captured.size());
 }
 
+// --- slice-0142: post-M1/M3 deauth pause protecting the induced four-way (ADR-0141, §4 #58) --------
+
+// A config with a captured window long enough to outlast the pause, a short deauth cadence, and a small
+// pause window, so the suppress-then-resume sequence is reachable in a deterministic tick timeline.
+static HuntConfig pauseConfig(uint32_t postM1ListenMs) {
+    HuntConfig c = testConfig();
+    c.captureWindowMs = 100;  // outlast the pause so resume is observable before the window ends.
+    c.deauthIntervalMs = 10;
+    c.postM1ListenMs = postM1ListenMs;
+    return c;
+}
+
+void test_an_inbound_m1_pauses_then_resumes_the_deauth_burst(void) {
+    // DoD scenario 1: an M1 for the target, arriving after the first burst, suppresses the next
+    // cadence-due burst for postM1ListenMs (our own burst would otherwise kick the client in the M1->M2
+    // gap and nullify the exchange the deauth induced), then the cadence resumes once the window elapses.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, pauseConfig(20), &tx);
+
+    driveToCapturingWithFirstBurst(engine, sniffer);  // first burst at t=36; next cadence due at 46.
+    TEST_ASSERT_EQUAL_UINT32(2, tx.count());
+
+    // An M1 for the target lands mid-window (a plain M1: beacon + M1 is neither wpa-sec- nor PMKID-valid,
+    // so Capturing continues). It bumps the collector's inFlightMsgSeq().
+    sniffer.deliver(buildEapol(kApA, kClient, sapper_test::kKeyInfoM1, true));
+
+    engine.tick(46);  // cadence is due, but the M1 edge arms the pause (until 46+20=66): no burst fires.
+    TEST_ASSERT_EQUAL_UINT32(2, tx.count());
+    engine.tick(50);  // still inside the listen window: still no burst.
+    TEST_ASSERT_EQUAL_UINT32(2, tx.count());
+
+    engine.tick(66);  // the listen window has elapsed and the cadence is still due: one burst resumes.
+    TEST_ASSERT_EQUAL_UINT32(4, tx.count());
+    TEST_ASSERT_EQUAL_UINT32(4, engine.deauthTxOk());
+}
+
+void test_an_inbound_m3_also_arms_the_deauth_pause(void) {
+    // ADR-0141: M3 means the four-way is still in flight, so it arms the pause exactly as M1 does — a
+    // stray deauth now would sever it just as in the M1->M2 gap.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, pauseConfig(20), &tx);
+
+    driveToCapturingWithFirstBurst(engine, sniffer);  // first burst at t=36; next due at 46.
+    TEST_ASSERT_EQUAL_UINT32(2, tx.count());
+
+    sniffer.deliver(buildEapol(kApA, kClient, sapper_test::kKeyInfoM3, true));  // M3 arrives.
+
+    engine.tick(46);  // cadence due, but the M3 edge armed the pause: suppressed.
+    TEST_ASSERT_EQUAL_UINT32(2, tx.count());
+    engine.tick(66);  // pause elapsed: the burst resumes.
+    TEST_ASSERT_EQUAL_UINT32(4, tx.count());
+}
+
+void test_no_deauth_pause_carries_across_a_retarget(void) {
+    // DoD scenario 3: an M1 seen under target A (which arms A's pause) must not suppress target B's first
+    // burst after the hunt advances — pauseDeauthUntil_/lastInFlightMsgSeq_ reset at retarget, synchronised
+    // with collector_.retarget() zeroing the counter. A long pause makes a leaked pause unmistakable.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntConfig cfg = pauseConfig(1000);  // a pause far longer than any window: if it carried, B is silent.
+    cfg.captureWindowMs = 40;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, cfg, &tx);
+    engine.setDeauthArmed(true);
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(buildBeacon(kApA, "Alpha", 1));
+    sniffer.deliver(buildBeacon(kApB, "Bravo", 1));
+    engine.tick(30);  // discovery ends -> quiesce.
+    engine.tick(35);  // -> capture A (equal RSSI, first-found) on ch1; cadences armed at t=35.
+    TEST_ASSERT_TRUE(bssidIs(engine.capturingBssid(), kApA));
+
+    engine.tick(36);  // A's first burst.
+    TEST_ASSERT_EQUAL_UINT32(2, tx.count());
+    sniffer.deliver(buildEapol(kApA, kClient, sapper_test::kKeyInfoM1, true));  // an M1 under A.
+    engine.tick(46);  // arms A's (long) pause; A stays silent for the rest of its window.
+    TEST_ASSERT_EQUAL_UINT32(2, tx.count());
+
+    engine.tick(75);  // A's window (35+40) ends -> quiesce (AdvanceNoReport: no valid capture).
+    engine.tick(80);  // settle -> advance to B on ch1; B's cadences re-armed, pause reset at t=80.
+    TEST_ASSERT_TRUE(bssidIs(engine.capturingBssid(), kApB));
+
+    engine.tick(81);  // B's first burst must fire: A's stale M1 does not carry the pause over.
+    TEST_ASSERT_EQUAL_UINT32(4, tx.count());
+}
+
+void test_a_solicited_m1_does_not_pause_deauth(void) {
+    // ADR-0141 (the spoofed-STA distinction): with deauth AND solicit co-armed (a supported combo, §4
+    // #47), an M1 the solicit itself elicited (addressed to our spoofed STA) must NOT pause deauth — else
+    // each solicited M1 re-arms the pause every cadence and starves the deauth burst for the whole window
+    // (solicitIntervalMs == postM1ListenMs by default). Deliver such an M1 mid-capture and confirm the next
+    // cadence-due deauth burst still fires. deauthTxOk() isolates deauth from the solicit frames.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, pauseConfig(20), &tx);
+    engine.setDeauthArmed(true);
+    engine.setSolicitArmed(true);
+
+    driveToCapturing(engine, sniffer);  // Capturing kApA; both cadences armed at t=35.
+    engine.tick(36);                    // first deauth burst (+ a solicit auth, counted separately).
+    TEST_ASSERT_EQUAL_UINT32(2, engine.deauthTxOk());
+
+    // The AP answers our solicited association with an M1 to our spoofed STA — a message WE elicited.
+    sniffer.deliver(buildEapol(kApA, defaultSolicitStaMac(), sapper_test::kKeyInfoM1, true));
+
+    engine.tick(46);  // the solicited M1 did not arm the pause, so the cadence-due deauth burst fires.
+    TEST_ASSERT_EQUAL_UINT32(4, engine.deauthTxOk());
+}
+
+void test_pmf_suppression_and_the_pause_coexist(void) {
+    // ADR-0141 interaction: on a PMF-Required target deauth is already suppressed outright (ADR-0126 #53),
+    // so neither the PMF early return nor the pause early return masks the other — the target transmits no
+    // deauth regardless of an inbound M1.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeRawTransmitter tx;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, pauseConfig(20), &tx);
+    engine.setDeauthArmed(true);
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(withRsnPmf(buildBeacon(kApA, "Alpha", 1), RsnPmf::Required));  // PMF-Required target.
+    engine.tick(30);
+    engine.tick(35);  // capture the PMF-Required AP.
+    engine.tick(36);  // would-be first burst: PMF suppresses it.
+    sniffer.deliver(buildEapol(kApA, kClient, sapper_test::kKeyInfoM1, true));
+    engine.tick(46);
+    engine.tick(66);
+    TEST_ASSERT_EQUAL_UINT32(0, tx.count());  // never any deauth on a PMF-Required target.
+}
+
 // --- Live-hunt pull snapshot (slice-0034 Scenarios A, B; ADR-0033) ---------------------------------
 
 void test_snapshot_reflects_discovering(void) {
@@ -1638,6 +1778,11 @@ int main(int, char**) {
     RUN_TEST(test_disarmed_engine_never_transmits);
     RUN_TEST(test_rejected_frames_count_as_txfail_not_txok);
     RUN_TEST(test_deauth_only_while_capturing_and_stops_once_captured);
+    RUN_TEST(test_an_inbound_m1_pauses_then_resumes_the_deauth_burst);
+    RUN_TEST(test_an_inbound_m3_also_arms_the_deauth_pause);
+    RUN_TEST(test_no_deauth_pause_carries_across_a_retarget);
+    RUN_TEST(test_a_solicited_m1_does_not_pause_deauth);
+    RUN_TEST(test_pmf_suppression_and_the_pause_coexist);
     RUN_TEST(test_snapshot_reflects_discovering);
     RUN_TEST(test_snapshot_reflects_populated_capturing);
     RUN_TEST(test_snapshot_hides_target_when_not_capturing);

@@ -79,6 +79,17 @@ public:
     bool isComplete() const { return handshake_.isComplete(); }
     const CapturedHandshake& handshake() const { return handshake_; }
 
+    /// Monotonic count of M1/M3 frames stored for the current target since the last retarget/reset
+    /// (ADR-0141). Clockless by design: ingest() runs in the driver callback (§4 #10) with no clock, and
+    /// the collector is host-tested without one, so the post-M1 deauth pause reads this counter app-task
+    /// side (HuntEngine::maybeTransmitDeauth) and converts a change into the pause deadline with its own
+    /// clock. Only M1 and M3 bump it (the messages that arm the pause, ADR-0141); M2/M4/beacon do not, and
+    /// neither does an M1/M3 addressed to our own spoofed solicit STA (ADR-0110) — that is a message WE
+    /// elicited, not a real client reassociating, so it must not pause deauth (else a co-armed solicit would
+    /// starve it). The app-task read of this driver-task-written counter is the ADR-0033 / §4 #18 lock-free pattern: a torn
+    /// read of an aligned uint32 is at worst one tick stale and the engine's != edge test tolerates it.
+    uint32_t inFlightMsgSeq() const { return inFlightMsgSeq_; }
+
     /// Discard everything collected, keeping the target BSSID and channel.
     void reset();
 
@@ -91,6 +102,7 @@ private:
     bool matchesTarget(const uint8_t* frame, uint16_t len) const;
 
     CapturedHandshake handshake_;
+    uint32_t inFlightMsgSeq_ = 0;  // bumped on an M1/M3 store; the clockless post-M1 deauth-pause seam (ADR-0141).
 };
 
 }  // namespace sapper
