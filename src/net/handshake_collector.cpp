@@ -130,6 +130,18 @@ void HandshakeCollector::ingest(const uint8_t* frame, uint16_t len) {
 
     const int slot = messageSlot(identifyMessage(eapol, eapolLen));
     if (slot < 0) return;  // EAPOL, but not one of the four pairwise messages.
+
+    // Pair write-once (ADR-0143): once the stored M1 and M2 form a wpa-sec-valid pair, freeze both
+    // slots. The collector keeps only the latest M1/M2 (ADR-0009) and isWpaSecValid() is read on the
+    // app task (ADR-0115) while frames keep overwriting slots on the driver task — so without this a
+    // later mismatched M2 (a second client's, or a different replay) or a solicited M1 addressed to our
+    // spoofed STA (ADR-0110) could clobber a good half and flip an already-valid capture back to invalid
+    // inside one tick, losing the handshake before the app task drains it. M3/M4 are never frozen (not
+    // the upload gate; a later one is harmless). The freeze engages only on a formed pair, so a mispair
+    // (the ADR-0115 open window) still accumulates until the matching half lands. m1m2FormPair reads the
+    // stored pair here (bounded, allocation-free), the same class of read ADR-0141 already does (§4 #8/#10).
+    if ((slot == 0 || slot == 1) && m1m2FormPair(handshake_)) return;
+
     store(handshake_.msg[slot], frame, len);
     // Arm the post-M1 deauth pause (ADR-0141): M1 (slot 0) and M3 (slot 2) are the in-flight messages
     // whose arrival means the four-way is live, so a continued deauth burst now would sever it. Bump the
