@@ -230,6 +230,21 @@ bool UploadSupervisor::drainQueue(DrainOutcome& outcome, uint32_t nowMs) {
             continue;
         }
 
+        // Re-validate the persisted capture against the CURRENT predicate before any upload (ADR-0147, §4
+        // #61). parseHandshakePcap fails exactly when the reconstruction is uploadable to NO backend — it
+        // gates on isWpaSecValid() || isPmkidValid() (pcap_reader.cpp, §4 #46a), the same predicate the
+        // enqueue gate (serializeHandshake) and the pwncrack leg use. A capture that fails is residue, not a
+        // retryable upload: a hidden SSID (empty ESSID, ADR-0146) that wpa-sec rejects every drain and never
+        // marks submitted, or a handshake stored under an older predicate (a pre-ADR-0115 M1/M2 mispair).
+        // Purge it (the raw pcap would be rejected by wpa-sec and yields no pwncrack hashline), rather than
+        // uploading it forever. Running up front means a hidden capture never reaches the pwncrack leg. A
+        // failed remove is a loud storeErrors that keeps the cycle dirty, exactly like the unreadable purge.
+        if (!parseHandshakePcap(uploadBuffer_, len, pwncrackHandshake_)) {
+            ++outcome.purgedUnuploadable;
+            if (!queue_.remove(pending[i].id)) { ++outcome.storeErrors; allTerminal = false; }
+            continue;
+        }
+
         // wpa-sec leg (pcap). Skipped when wpa-sec already holds this BSSID (so a retry for pwncrack alone
         // does not re-upload to wpa-sec). Record the submission on a terminal success only (Accepted or
         // Duplicate), never on Rejected: gate on knowledge, not hope (ADR-0059 #4 / ADR-0065).
@@ -250,7 +265,7 @@ bool UploadSupervisor::drainQueue(DrainOutcome& outcome, uint32_t nowMs) {
         // BSSID. uploadToPwncrack returns whether pwncrack is now terminal for it (Accepted, or no hc22000
         // line to send); a rejection leaves it owing and keeps the capture for the next window.
         if (pwncrackOn && !pwncrackDone) {
-            pwncrackDone = uploadToPwncrack(uploadBuffer_, len, bssid, outcome, nowMs, markedPwncrack);
+            pwncrackDone = uploadToPwncrack(bssid, outcome, nowMs, markedPwncrack);
             if (!pwncrackDone) allTerminal = false;
         }
 
@@ -278,20 +293,20 @@ bool UploadSupervisor::drainQueue(DrainOutcome& outcome, uint32_t nowMs) {
     return allTerminal && outcome.storeErrors == 0;
 }
 
-bool UploadSupervisor::uploadToPwncrack(const uint8_t* pcap, size_t len, const uint8_t bssid[6],
-                                        DrainOutcome& outcome, uint32_t nowMs, bool& flushNeeded) {
-    // Re-derive the hashline from the persisted pcap (ADR-0109 #2): parse the pcap back to a
-    // CapturedHandshake, then build the hashcat line, both pure and round-trip-tested. Try the WPA*02
-    // 4-way line first (ADR-0108) and, when the capture holds no 4-way to make one, fall back to the
-    // WPA*01 PMKID line (ADR-0110 #5e: the drain tries the 4-way then the PMKID line by what the capture
-    // holds) - a clientless-PMKID capture (beacon+M1, no M2) has no WPA*02 but a valid WPA*01. A capture from which
-    // NEITHER line derives (a hidden SSID, or neither a full 4-way nor a PMKID M1) yields nothing pwncrack
-    // can take, now or ever, so treat it as terminal for pwncrack: it must not block the capture's removal
-    // once wpa-sec is done (wpa-sec still uploads the pcap, which its own ESSID discovery can crack).
-    // Counted so it is visible.
-    if (!parseHandshakePcap(pcap, len, pwncrackHandshake_) ||
-        (!buildHc22000Line(pwncrackHandshake_, pwncrackLine_, sizeof(pwncrackLine_)) &&
-         !buildPmkidHc22000Line(pwncrackHandshake_, pwncrackLine_, sizeof(pwncrackLine_)))) {
+bool UploadSupervisor::uploadToPwncrack(const uint8_t bssid[6], DrainOutcome& outcome, uint32_t nowMs,
+                                        bool& flushNeeded) {
+    // Build the hashline from pwncrackHandshake_, already parsed from the persisted pcap by the ADR-0147
+    // up-front re-validation in drainQueue (ADR-0109 #2; no re-parse here). Try the WPA*02 4-way line first
+    // (ADR-0108) and, when the capture holds no 4-way to make one, fall back to the WPA*01 PMKID line
+    // (ADR-0110 #5e: the drain tries the 4-way then the PMKID line by what the capture holds) - a
+    // clientless-PMKID capture (beacon+M1, no M2) has no WPA*02 but a valid WPA*01. A capture from which
+    // NEITHER line derives yields nothing pwncrack can take, now or ever, so treat it as terminal for pwncrack:
+    // it must not block the capture's removal once wpa-sec is done. Since ADR-0147 re-validates and purges an
+    // unuploadable capture up front, a hidden SSID (empty ESSID) never reaches here; this branch now covers
+    // only a non-hidden edge where a capture is wpa-sec-uploadable but yields no hashcat line. Counted so it
+    // is visible.
+    if (!buildHc22000Line(pwncrackHandshake_, pwncrackLine_, sizeof(pwncrackLine_)) &&
+        !buildPmkidHc22000Line(pwncrackHandshake_, pwncrackLine_, sizeof(pwncrackLine_))) {
         ++outcome.pwncrackUnderivable;
         return true;
     }

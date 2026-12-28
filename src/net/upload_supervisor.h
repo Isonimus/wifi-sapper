@@ -86,6 +86,10 @@ struct DrainOutcome {
     size_t duplicate = 0;      ///< Uploads wpa-sec already held (also terminal success).
     size_t rejected = 0;       ///< Uploads kept for retry (non-success or unrecognised — decision #2).
     size_t purged = 0;         ///< Unreadable (corrupt) captures dropped so the queue can go clean (#1).
+    size_t purgedUnuploadable = 0; ///< Captures that re-validate as uploadable to NO backend (a hidden SSID,
+                                   ///< ADR-0146, or a handshake no longer isWpaSecValid/isPmkidValid) dropped at
+                                   ///< drain instead of re-uploaded forever (ADR-0147, §4 #61). Resolved like a
+                                   ///< purge, not an upload error.
     size_t skippedCracked = 0; ///< Already-recovered captures dropped without upload (ADR-0059 gate A) —
                                ///< resolved like a purge, so it is not counted as an upload error.
     size_t skippedSubmitted = 0; ///< Captures dropped without upload because every provisioned backend
@@ -190,13 +194,13 @@ private:
     bool pwncrackProvisioned() const {
         return pwncrackUploader_ != nullptr && pwncrackKey_ != nullptr && pwncrackKey_[0] != '\0';
     }
-    /// Upload one capture's re-derived hc22000 line to pwncrack (ADR-0109). @p pcap/@p len are the
-    /// capture's persisted pcap bytes already read for the wpa-sec leg. Returns whether pwncrack is now
-    /// terminal for this @p bssid: Accepted, or no hc22000 line to send (hidden SSID); false if pwncrack
-    /// rejected it (keep and retry). On a terminal accept it marks the pwncrack submitted set and sets
-    /// @p flushNeeded. Uses the member scratch buffers so nothing large sits on the drain stack.
-    bool uploadToPwncrack(const uint8_t* pcap, size_t len, const uint8_t bssid[6], DrainOutcome& outcome,
-                          uint32_t nowMs, bool& flushNeeded);
+    /// Upload one capture's re-derived hc22000 line to pwncrack (ADR-0109) from `pwncrackHandshake_`, which
+    /// the caller has already parsed from the persisted pcap for the ADR-0147 re-validation (so the hashline
+    /// is built from the same parse, never re-parsed). Returns whether pwncrack is now terminal for this
+    /// @p bssid: Accepted, or no hc22000 line to build; false if pwncrack rejected it (keep and retry). On a
+    /// terminal accept it marks the pwncrack submitted set and sets @p flushNeeded. Uses the member scratch
+    /// buffers so nothing large sits on the drain stack.
+    bool uploadToPwncrack(const uint8_t bssid[6], DrainOutcome& outcome, uint32_t nowMs, bool& flushNeeded);
     /// Broadcast the cosmetic HandshakeCaptured fact (identity only) for a successfully enqueued
     /// capture, so surfaces can announce it (ADR-0031, §4 #17). No-op when no bus is wired.
     void publishCaptured(const CapturedHandshake& handshake);
@@ -228,11 +232,14 @@ private:
     uint32_t drainCount_ = 0;         ///< Monotonic count of cycles run (drainCount()).
     DrainOutcome lastDrain_;
     uint8_t uploadBuffer_[kMaxSerializedPcapLen];  ///< Read target during a drain; no heap.
-    // pwncrack drain scratch (ADR-0109 #2). Members, not stack locals: the CapturedHandshake alone is a
-    // few KB, and putting it on the drain stack would sit under the nested TLS upload and risk overflow
-    // (the same reason uploadBuffer_ is a member). Only touched when pwncrack is provisioned; a wpa-sec-only
-    // device never reads them, it just carries the unused space (the runtime-optional backend's RAM cost).
-    CapturedHandshake pwncrackHandshake_;      ///< the persisted pcap re-parsed back to a handshake.
+    // Drain scratch. Members, not stack locals: the CapturedHandshake alone is a few KB, and putting it on
+    // the drain stack would sit under the nested TLS upload and risk overflow (the same reason uploadBuffer_
+    // is a member). pwncrackHandshake_ is parsed once per readable capture for the ADR-0147 re-validation
+    // (every device) and then reused for the pwncrack hashline when that backend is provisioned (ADR-0109
+    // #2); pwncrackLine_ is touched only on a provisioned-pwncrack device.
+    CapturedHandshake pwncrackHandshake_;      ///< the persisted pcap re-parsed back to a handshake, for the
+                                               ///< drain-time re-validation (ADR-0147, every readable capture)
+                                               ///< and then the pwncrack hashline (ADR-0109, when provisioned).
     char pwncrackLine_[kHc22000LineMax] = {};  ///< the hc22000 line derived from it (WPA*02 4-way, or WPA*01 PMKID).
 };
 

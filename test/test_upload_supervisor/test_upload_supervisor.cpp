@@ -829,8 +829,9 @@ public:
 
 static const char* kPwncrackKey = "test-pwncrack-key";
 
-/// A beacon+M1+M2 handshake for a hidden network (empty SSID): wpa-sec-valid (uploads as a pcap), but it
-/// has no crackable WPA*02 line, so pwncrack's buildHc22000Line yields nothing (ADR-0108 decision #4).
+/// A beacon+M1+M2 handshake for a hidden network (empty SSID). Since ADR-0146 it is neither
+/// isWpaSecValid nor isPmkidValid (both backends need the ESSID), so serializeHandshake refuses to
+/// emit it and onCaptureReady returns NotUploadable — the source of new hidden captures is closed.
 static CapturedHandshake makeHiddenHandshake(const uint8_t bssid[6]) {
     HandshakeCollector collector(bssid, 6);
     const std::vector<uint8_t> beacon = buildBeacon(bssid, "", 6);  // hidden: empty SSID element.
@@ -840,6 +841,30 @@ static CapturedHandshake makeHiddenHandshake(const uint8_t bssid[6]) {
     const std::vector<uint8_t> m2 = buildEapol(bssid, kClient, sapper_test::kKeyInfoM2, false);
     collector.ingest(m2.data(), static_cast<uint16_t>(m2.size()));
     return collector.handshake();
+}
+
+/// Serialize raw 802.11 frames into pcap bytes the way the pre-ADR-0146 serializeHandshake did (global
+/// header + one record per frame, little-endian, native), WITHOUT the validity gate. The current
+/// serializeHandshake refuses to emit a hidden capture, so a test cannot build the residue a pre-fix
+/// field unit persisted through the normal queue path; this reproduces exactly those on-flash bytes so
+/// the drain-time re-validation (ADR-0147) can be exercised against them.
+static std::vector<uint8_t> framesToPcapBytes(const std::vector<std::vector<uint8_t>>& frames) {
+    std::vector<uint8_t> out;
+    auto le16 = [&](uint16_t v) { out.push_back(v & 0xff); out.push_back((v >> 8) & 0xff); };
+    auto le32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xff));
+    };
+    le32(kPcapMagicMicroseconds); le16(kPcapVersionMajor); le16(kPcapVersionMinor);
+    le32(0); le32(0); le32(kPcapSnapLen); le32(kPcapLinkTypeIeee80211);  // thisZone, sigFigs, snapLen, net.
+    uint32_t index = 0;
+    for (const auto& f : frames) {
+        le32(0);                                        // tsSec
+        le32(index++);                                  // tsUsec = emission index (as serializeHandshake)
+        le32(static_cast<uint32_t>(f.size()));          // inclLen
+        le32(static_cast<uint32_t>(f.size()));          // origLen
+        out.insert(out.end(), f.begin(), f.end());
+    }
+    return out;
 }
 
 /// A clientless-PMKID capture (beacon + an M1 carrying a PMKID KDE, no M2): uploadable as a {beacon+M1}
@@ -1046,6 +1071,46 @@ void test_a_hidden_capture_reaches_neither_backend(void) {
     TEST_ASSERT_FALSE(pwnSubmitted.isSubmitted(hidden.data()));
 }
 
+void test_stored_hidden_residue_is_purged_at_drain_while_a_valid_capture_still_uploads(void) {
+    // ADR-0147: a hidden-SSID capture a pre-fix field unit already persisted (its old predicate accepted
+    // it; serializeHandshake refuses to now, so seed the bytes directly) must be re-validated and purged
+    // at drain, not re-uploaded. The old drain uploaded the raw pcap to wpa-sec, which rejected it every
+    // window, never marking it submitted or removing it -> perpetual re-upload (the observed StickS3 bug).
+    // A valid capture in the same batch still uploads untouched, proving re-validation is transparent.
+    // Fail-before (no drain re-validation): the hidden capture is uploaded too (uploader.calls == 2) and
+    // purgedUnuploadable stays 0.
+    UploadSupervisorConfig config;
+    config.drainThreshold = 1;
+    config.settleMs = 5;
+    config.maxDrainIntervalMs = 1000000;
+    Rig rig(config);
+    rig.uploader.defaultResult = UploadResult::Accepted;
+    rig.start(0);
+
+    // Seed the hidden residue directly on "flash" (oldest id), as a pre-ADR-0146 unit holds it.
+    const auto hidden = bssidN(7);
+    const std::vector<uint8_t> beacon = buildBeacon(hidden.data(), "", 6);  // empty SSID -> uncrackable.
+    const std::vector<uint8_t> m1 = buildEapol(hidden.data(), kClient, sapper_test::kKeyInfoM1, true);
+    const std::vector<uint8_t> m2 = buildEapol(hidden.data(), kClient, sapper_test::kKeyInfoM2, false);
+    const std::vector<uint8_t> hiddenPcap = framesToPcapBytes({beacon, m1, m2});
+    uint32_t seededId = 0;
+    TEST_ASSERT_TRUE(rig.store.enqueue(hidden.data(), hiddenPcap.data(), hiddenPcap.size(), seededId));
+
+    // A fresh valid capture triggers the drain (threshold 1) and shares the batch.
+    const auto good = bssidN(8);
+    rig.supervisor.onCaptureReady(makeHandshake(good.data()));
+
+    rig.supervisor.tick(100);  // threshold reached -> stop, settle.
+    rig.supervisor.tick(106);  // settle elapsed -> one drain cycle.
+
+    TEST_ASSERT_EQUAL_UINT32(1, rig.supervisor.lastDrain().purgedUnuploadable);  // the hidden one shed,
+    TEST_ASSERT_EQUAL_UINT32(1, rig.supervisor.lastDrain().accepted);            // the valid one uploaded,
+    TEST_ASSERT_EQUAL_UINT32(0, rig.supervisor.lastDrain().rejected);            // nothing rejected,
+    TEST_ASSERT_EQUAL_UINT32(1, rig.uploader.calls.size());  // wpa-sec saw ONLY the valid capture,
+    TEST_ASSERT_EQUAL_UINT32(0, rig.store.size());           // both gone: purged + uploaded,
+    TEST_ASSERT_EQUAL_UINT32(0, rig.supervisor.pendingActivity());  // and the cycle went clean (no wedge).
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_capture_below_threshold_is_enqueued_without_pausing_the_hunt);
@@ -1077,5 +1142,6 @@ int main(int, char**) {
     RUN_TEST(test_pwncrack_rejection_keeps_capture_without_reuploading_wpasec);
     RUN_TEST(test_pwncrack_already_submitted_skips_only_pwncrack);
     RUN_TEST(test_a_hidden_capture_reaches_neither_backend);
+    RUN_TEST(test_stored_hidden_residue_is_purged_at_drain_while_a_valid_capture_still_uploads);
     return UNITY_END();
 }
