@@ -29,6 +29,12 @@ namespace sapper {
 inline constexpr const BoardProfile& kActiveBoard = kTEmbedProfile;
 }
 #define SAPPER_BOARD_HAS_DISPLAY 1
+#elif defined(SAPPER_BOARD_M5STICK_S3)
+#include "config/boards/m5stick_s3.h"
+namespace sapper {
+inline constexpr const BoardProfile& kActiveBoard = kM5StickS3Profile;
+}
+#define SAPPER_BOARD_HAS_DISPLAY 1
 #elif defined(SAPPER_BOARD_ESP32_3248S035C)
 #include "config/boards/esp32_3248s035c.h"
 namespace sapper {

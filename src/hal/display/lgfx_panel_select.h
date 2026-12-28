@@ -31,6 +31,11 @@ using ActiveLgfxPanel = LGFX_M5StickCPlus2;
 namespace sapper {
 using ActiveLgfxPanel = LGFX_T_embed;
 }
+#elif defined(SAPPER_BOARD_M5STICK_S3)
+#include "hal/display/lgfx_m5stick_s3.h"
+namespace sapper {
+using ActiveLgfxPanel = LGFX_M5StickS3;
+}
 #elif defined(SAPPER_BOARD_ESP32_3248S035C)
 #include "hal/display/lgfx_cyd.h"
 namespace sapper {

@@ -21,6 +21,7 @@
 #include "config/maintenance_intent.h"
 #include "hal/display/display_hal.h"
 #include "hal/display/null_display.h"
+#include "hal/power/board_power_init.h"  // boardPowerInit(): StickS3 M5PM1 PMIC LCD-rail + power-hold, else no-op
 #include "hal/input/tca8418_keyboard.h"
 #include "hal/serial/serial_channel.h"
 #include "net/captive_portal.h"
@@ -420,6 +421,10 @@ void setup() {
         pinMode(kActiveBoard.powerHoldPin, OUTPUT);
         digitalWrite(kActiveBoard.powerHoldPin, HIGH);
     }
+    // Board power bring-up that is richer than a single GPIO latch: the StickS3's M5PM1 PMIC enables the
+    // LCD power rail (L3B/PYG2) and latches the power-hold over I2C (no-op on every other board). Must run
+    // before display().begin(), or the ST7789P3 panel has no rail and stays black (board_power_init.h).
+    boardPowerInit();
 
     Serial.begin(115200);
     delay(200);  // let the S3 USB-CDC endpoint enumerate before the first line
