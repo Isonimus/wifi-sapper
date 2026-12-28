@@ -239,9 +239,9 @@ already been cracked or submitted (or is open, or briefly cooling down), the hun
 capture and keeps re-scanning by design; after a few seconds the scan line turns amber and reads "no
 targets" so this is not mistaken for a hang, and reverts as soon as a fresh target appears. A coarse
 **battery icon** sits
-top-right on a board whose battery divider has been measured (the M5StickC Plus2 today; it reads the
-cell voltage and shows a four-segment charge level), so a field unit's remaining power is visible at a
-glance. The layout adapts to the panel size, so a larger panel (e.g. the T-embed's 320x170) uses the
+top-right on a board whose battery can be read (the M5StickC Plus2 via its measured ADC divider, and
+the StickS3 which reads the cell voltage from its M5PM1 power chip over I2C; both show a four-segment
+charge level), so a field unit's remaining power is visible at a glance. The layout adapts to the panel size, so a larger panel (e.g. the T-embed's 320x170) uses the
 extra room rather than a fixed corner. It **never** shows a recovered password — the panel is
 over-the-shoulder visible, so read the passwords in
 [Maintenance mode](#maintenance-mode-results-dashboard) instead.

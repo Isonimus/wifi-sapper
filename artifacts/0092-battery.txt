@@ -1,1 +1,1 @@
-[BATT] mv=4238 level=FULL
+[BATT] mv=4172 level=FULL

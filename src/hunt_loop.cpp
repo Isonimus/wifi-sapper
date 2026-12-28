@@ -36,6 +36,7 @@
 #include "net/uploader_pwncrack.h"  // PwncrackUploader (ADR-0109 #46 second-backend upload).
 #include "net/uploader_wpasec.h"
 #include "surface/battery_gauge_esp32.h"
+#include "surface/battery_gauge_m5pm1.h"  // M5Pm1BatteryGauge — the StickS3 I2C PMIC gauge (ADR-0149).
 #include "surface/battery_model.h"  // batteryLevelName — the [BATT] diagnostic line.
 #include "surface/led_driver_esp32.h"
 #include "surface/led_status_surface.h"
@@ -207,7 +208,14 @@ LedStatusSurface g_ledSurface(g_ledDriver);
 // measured divider, so the icon never shows a guessed level. The last logged bucket drives the `[BATT]`
 // diagnostic line (the machine-checkable verify half), emitted on each bucket change and on a slow
 // heartbeat so a mid-run observer always sees the current charge within a bounded window.
+// Compile-time gauge selection (ADR-0149, the ADR-0002 capability layer, inlined at this and the enable
+// site below for the rule-of-three reason ADR-0080/0082 inline manifest placement): the StickS3 reads the
+// battery over the M5PM1 I2C PMIC (no ADC pin), every other board reads an ADC pin via Esp32BatteryGauge.
+#if defined(SAPPER_BOARD_M5STICK_S3)
+M5Pm1BatteryGauge g_batteryGauge;
+#else
 Esp32BatteryGauge g_batteryGauge(kActiveBoard);
+#endif
 BatteryLevel g_lastLoggedBatteryLevel = BatteryLevel::Unknown;
 uint32_t g_battLogDueMs = 0;  ///< When the next battery heartbeat log is due (also fires on a bucket change).
 /// Battery diagnostic heartbeat: slow (charge moves over minutes), but frequent enough that an observer
@@ -515,7 +523,15 @@ bool huntLoopBegin(const ProvisioningRecord& creds, const UploadSupervisorConfig
         // it over serial on a screenless board is a separate feature, deferred (LEDGER), not a silent gap.
         // Wire the gauge only on a board with both a pin and a MEASURED divider, so the HUD never shows a
         // guessed level; a board with no pin or an unmeasured divider logs why it is off, not a silent absence.
-        if (kActiveBoard.batteryAdcPin < 0) {
+        // "Has a gauge" is no longer `batteryAdcPin >= 0` alone: the StickS3's gauge is the I2C M5PM1, not
+        // an ADC pin, so it has a gauge despite batteryAdcPin == -1 (ADR-0149, refining §4 #40). Compile-time
+        // selected to match g_batteryGauge above.
+#if defined(SAPPER_BOARD_M5STICK_S3)
+        constexpr bool kBoardHasBatteryGauge = true;  // I2C PMIC gauge
+#else
+        const bool kBoardHasBatteryGauge = kActiveBoard.batteryAdcPin >= 0;  // ADC-pin gauge
+#endif
+        if (!kBoardHasBatteryGauge) {
             Serial.println("[BATT] disabled (no gauge)");
         } else if (kActiveBoard.batteryDividerPermille == 0) {
             Serial.println("[BATT] disabled (uncalibrated divider)");

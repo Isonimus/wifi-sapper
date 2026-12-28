@@ -45,8 +45,11 @@ inline constexpr BoardProfile kM5StickS3Profile = {
     .hasPsram = true,                   // 8 MB quad (QSPI 3.3V) APS6404; confirmed live on device by the heap-caps proof (ADR-0080) — the measured gate
     .led = LedKind::None,               // no status-LED GPIO documented (only the download-mode green LED); confirm on device
     .ledPin = -1,
-    .batteryAdcPin = -1,                // PMIC-only: no ADC divider pin, so BatteryLevel::Unknown (icon hidden); I2C M5PM1 gauge deferred (ADR-0091, LEDGER)
-    // batteryDividerPermille defaults to 0 (no ADC pin, so unused).
+    .batteryAdcPin = -1,                // PMIC-only: no ADC divider pin. The gauge is the I2C M5Pm1BatteryGauge
+                                        // selected at compile time (ADR-0149), not the ADC Esp32BatteryGauge, so
+                                        // batteryAdcPin stays -1 though the board DOES have a gauge.
+    .batteryDividerPermille = 1000,     // identity: the M5PM1 reports the CELL voltage directly in mv, so the pure
+                                        // BatteryModel scales 1:1 (ADR-0149). NOT an ADC resistor divider; do not set to 0.
     .lcdCs = 41, .lcdDc = 45, .lcdRst = 21, .lcdBl = 38,  // M5 StickS3 documented LCD pins
     .sdCs = -1, .sdMosi = -1, .sdMiso = -1, .sdClk = -1,  // no SD slot
     .bootButtonPin = 12,                // BtnB (G12) side button, active-low; the Maintenance-entry hold (ADR-0078). Measured on device
