@@ -197,16 +197,19 @@ void test_full_set_round_trips_all_five_frames(void) {
 }
 
 // --- A hidden-SSID capture still round-trips the frames (buildHc22000Line rejects it downstream, not us). ---
-void test_hidden_ssid_round_trips_but_empty_essid(void) {
+void test_hidden_ssid_capture_does_not_serialize(void) {
+    // ADR-0146: a hidden-SSID capture (empty beacon ESSID) is neither wpa-sec-valid nor PMKID-valid, so it
+    // never serializes to a pcap for upload — serializeHandshake's isWpaSecValid||isPmkidValid gate
+    // (pcap.cpp) now refuses it (defense in depth with the validity predicates). So there is nothing to
+    // round-trip: the empty-ESSID capture is designed out of the upload pipeline, closing the field bug
+    // where such a pcap re-uploaded to wpa-sec forever. Fail-before: it used to serialize and parse back.
     CapturedHandshake original = makeHandshake("");  // hidden network: empty SSID element.
-    std::vector<uint8_t> bytes = serialize(original);
-
-    CapturedHandshake parsed;
-    TEST_ASSERT_TRUE(parseHandshakePcap(bytes.data(), bytes.size(), parsed));
-    TEST_ASSERT_TRUE(parsed.isWpaSecValid());
-    TEST_ASSERT_EQUAL_STRING("", parsed.ssid);
+    TEST_ASSERT_FALSE(original.isWpaSecValid());
+    TEST_ASSERT_FALSE(original.isPmkidValid());
+    BufferSink sink;
+    TEST_ASSERT_FALSE(serializeHandshake(original, sink));  // nothing uploadable to emit.
     char out[kHc22000LineMax];
-    TEST_ASSERT_FALSE(buildHc22000Line(parsed, out, sizeof(out)));  // hidden => no WPA*02 line (ADR-0108).
+    TEST_ASSERT_FALSE(buildHc22000Line(original, out, sizeof(out)));  // and no WPA*02 line (ADR-0108).
 }
 
 // --- Fail loud: nullptr / too short for the global header. ---
@@ -324,7 +327,7 @@ int main(int, char**) {
     RUN_TEST(test_hc22000_from_pcap_equals_hc22000_from_handshake);
     RUN_TEST(test_pmkid_round_trips_and_wpa01_from_pcap_equals_direct);
     RUN_TEST(test_full_set_round_trips_all_five_frames);
-    RUN_TEST(test_hidden_ssid_round_trips_but_empty_essid);
+    RUN_TEST(test_hidden_ssid_capture_does_not_serialize);
     RUN_TEST(test_null_or_short_buffer_fails);
     RUN_TEST(test_wrong_magic_fails);
     RUN_TEST(test_wrong_link_type_fails);

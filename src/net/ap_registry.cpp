@@ -55,7 +55,13 @@ void ApRegistry::recordBeacon(const uint8_t* frame, uint16_t len, int8_t rssi) {
     // writes visible to the app-task reader, which reads count_ with acquire and only then the entry.
     DiscoveredAp& slot = aps_[n];
     std::memcpy(slot.bssid, bssid, sizeof(slot.bssid));
-    beaconSsid(frame, len, slot.ssid);  // empty on a hidden or malformed-SSID network; still recorded.
+    // beaconSsid returns true with an empty string for a well-formed zero-length SSID (confirmed hidden),
+    // and false for a malformed/truncated SSID IE. Record the distinction so target selection can skip a
+    // *confirmed-hidden* AP (uncrackable, ADR-0146) while still targeting a named AP whose first-sighting
+    // beacon was merely unparseable (fail toward capturing, like isOpen/pmf). Either way slot.ssid is set
+    // (empty on both) for the HUD and the collector's own re-parse during the capture dwell.
+    const bool ssidParsed = beaconSsid(frame, len, slot.ssid);
+    slot.ssidHidden = ssidParsed && slot.ssid[0] == '\0';  // parsed a zero-length SSID element -> hidden.
     const uint8_t advertised = beaconChannel(frame, len);
     // The beacon's own DS-Parameter-Set channel is authoritative; fall back to the channel we are
     // sweeping only when the beacon does not state one (ADR-0013 decision #3).

@@ -953,6 +953,68 @@ void test_all_open_degrades_to_rediscovery_not_a_spin(void) {
     TEST_ASSERT_EQUAL_UINT32(0, observer.captured.size());  // nothing was captured.
 }
 
+// --- skip-hidden: never target a hidden-SSID network (ADR-0146 #60) ---------------------------------
+
+void test_hidden_ssid_ap_is_never_targeted_but_named_one_is(void) {
+    // A hidden AP (empty beacon SSID) is uncrackable by both backends (no ESSID), so the engine skips it in
+    // target selection like an open AP and captures the named one. Fail-before: without the isSelectable
+    // empty-ssid skip, the hidden kApA is targeted first.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig());
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(buildBeacon(kApA, "", 1));         // index 0 — hidden (empty SSID), encrypted.
+    sniffer.deliver(buildBeacon(kApB, "Bravo", 6));    // index 1 — named.
+    engine.tick(30);  // discovery ends -> quiesce toward capture.
+
+    engine.tick(35);  // settle elapsed -> kApA is hidden, so skip straight to kApB.
+    TEST_ASSERT_EQUAL(static_cast<int>(HuntEngine::Phase::Capturing), static_cast<int>(engine.phase()));
+    TEST_ASSERT_TRUE(bssidIs(engine.capturingBssid(), kApB));  // never Capturing for the hidden kApA.
+    TEST_ASSERT_EQUAL_UINT8(6, sniffer.currentChannel);        // never tuned to kApA's channel 1.
+}
+
+void test_all_hidden_degrades_to_rediscovery_not_a_spin(void) {
+    // Every discovered AP is hidden -> selection exhausts and re-discovers, never a spin or a capture.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig());
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(buildBeacon(kApA, "", 1));
+    sniffer.deliver(buildBeacon(kApB, "", 6));
+    engine.tick(30);  // discovery ends -> quiesce toward capture.
+
+    engine.tick(35);  // settle elapsed -> both hidden, so skip all -> re-discover.
+    TEST_ASSERT_EQUAL(static_cast<int>(HuntEngine::Phase::Discovering), static_cast<int>(engine.phase()));
+    TEST_ASSERT_EQUAL_UINT32(0, engine.discoveredCount());  // registry reset for the new sweep.
+    TEST_ASSERT_EQUAL_UINT32(0, observer.captured.size());  // nothing was captured.
+}
+
+void test_a_named_ap_with_a_malformed_first_beacon_is_still_targeted(void) {
+    // ADR-0146 fail-toward-capturing: the hidden skip keys on the confirmed-hidden flag (a parsed zero-length
+    // SSID), NOT an empty ssid. A real AP whose first-sighting beacon is malformed/truncated records an empty
+    // ssid but ssidHidden=false, so it must still be targeted (the registry is first-sighting-immutable, so a
+    // later clean beacon cannot refresh the name — only the capture dwell's re-parse recovers it). Fail-before
+    // (the empty-ssid skip): this AP would be wrongly skipped as hidden for the whole cycle.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig());
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    std::vector<uint8_t> truncated = buildBeacon(kApA, "RealName", 1);
+    truncated.resize(36);  // header + fixed body only: no SSID IE -> beaconSsid=false -> ssidHidden=false.
+    sniffer.deliver(truncated);
+    engine.tick(30);  // discovery ends -> quiesce toward capture.
+
+    engine.tick(35);  // settle -> kApA is not confirmed-hidden, so it IS targeted (not skipped).
+    TEST_ASSERT_EQUAL(static_cast<int>(HuntEngine::Phase::Capturing), static_cast<int>(engine.phase()));
+    TEST_ASSERT_TRUE(bssidIs(engine.capturingBssid(), kApA));
+}
+
 // --- Gate C: skip targeting an already-submitted AP (slice-0066 Scenarios A, B; ADR-0065 #30) --------
 
 void test_submitted_ap_is_never_targeted_but_unsubmitted_one_is(void) {
@@ -1880,6 +1942,9 @@ int main(int, char**) {
     RUN_TEST(test_an_empty_sweep_clears_a_prior_exhaustion);
     RUN_TEST(test_open_ap_is_never_targeted_but_encrypted_one_is);
     RUN_TEST(test_all_open_degrades_to_rediscovery_not_a_spin);
+    RUN_TEST(test_hidden_ssid_ap_is_never_targeted_but_named_one_is);
+    RUN_TEST(test_all_hidden_degrades_to_rediscovery_not_a_spin);
+    RUN_TEST(test_a_named_ap_with_a_malformed_first_beacon_is_still_targeted);
     RUN_TEST(test_submitted_ap_is_never_targeted_but_unsubmitted_one_is);
     RUN_TEST(test_submitted_lookup_wired_but_empty_targets_every_ap);
     RUN_TEST(test_all_submitted_degrades_to_rediscovery_not_a_spin);

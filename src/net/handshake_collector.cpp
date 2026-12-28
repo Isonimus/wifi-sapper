@@ -73,13 +73,18 @@ bool CapturedHandshake::has(HandshakeMessage message) const {
 }
 
 bool CapturedHandshake::isWpaSecValid() const {
-    // Beacon plus an M1/M2 pair from one exchange, not merely both present (ADR-0115): a mispaired
-    // M1/M2 yields a capture wpa-sec rejects as "no valid handshakes."
-    return hasBeacon() && m1m2FormPair(*this);
+    // A non-empty ESSID is required (ADR-0146): both backends derive the crackable hash from the beacon
+    // ESSID, so a hidden-SSID (empty beacon SSID) capture is uncrackable everywhere and wpa-sec rejects it
+    // perpetually as "no valid handshakes/PMKIDs." Then a beacon plus an M1/M2 pair from one exchange, not
+    // merely both present (ADR-0115): a mispaired M1/M2 yields a capture wpa-sec rejects as "no valid
+    // handshakes."
+    return ssid[0] != '\0' && hasBeacon() && m1m2FormPair(*this);
 }
 
 bool CapturedHandshake::isPmkidValid() const {
-    if (!hasBeacon() || !has(HandshakeMessage::M1)) return false;
+    // A non-empty ESSID is required (ADR-0146): a PMKID is crackable only paired with the beacon ESSID, so
+    // a hidden-SSID PMKID M1 is uncrackable and wpa-sec rejects it forever (the observed stale-reject bug).
+    if (ssid[0] == '\0' || !hasBeacon() || !has(HandshakeMessage::M1)) return false;
     const CapturedFrame& m1 = msg[0];
     uint16_t eapolLen = 0;
     const uint8_t* eapol = locateEapol(m1.data, m1.len, eapolLen);

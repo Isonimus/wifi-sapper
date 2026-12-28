@@ -199,10 +199,14 @@ uint8_t HuntEngine::priorFailures(const uint8_t* bssid) const {
 
 bool HuntEngine::isSelectable(const DiscoveredAp& ap, uint32_t nowMs) const {
     // The hard pre-filters (orthogonal to the composite score, ADR-0130): open has no WPA 4-way (ADR-0063
-    // #29); cracked (gate B, ADR-0061 #28) or submitted (gate C, ADR-0065 #30) is done; gates B/C are off by
+    // #29); hidden (empty beacon ESSID) is uncrackable by both backends, which need the ESSID (ADR-0146);
+    // cracked (gate B, ADR-0061 #28) or submitted (gate C, ADR-0065 #30) is done; gates B/C are off by
     // default (unset lookup = target every AP). Then the exponential-backoff cooldown (ADR-0130 #54).
     // No attemptedThisCycle_ here — eligibility, not cycle fairness (slice-0145).
     if (ap.isOpen) return false;
+    if (ap.ssidHidden) return false;  // confirmed-hidden SSID: uncrackable without an ESSID (ADR-0146). An
+                                      // unparseable-SSID beacon is NOT ssidHidden, so a named AP whose first
+                                      // beacon was corrupt is still targeted (fail toward capturing).
     if (crackedLookup_ != nullptr && crackedLookup_->isCracked(ap.bssid)) return false;
     if (submittedLookup_ != nullptr && submittedLookup_->isSubmitted(ap.bssid)) return false;
     if (cooldownActive(ap.bssid, nowMs)) return false;

@@ -155,6 +155,30 @@ void test_four_way_is_wpasec_valid_and_not_pmkid(void) {
     TEST_ASSERT_FALSE(c.isPmkidValid());
 }
 
+// ADR-0146: a hidden-SSID AP (empty beacon ESSID) is uncrackable by both backends, so a 4-way capture
+// of it is NOT wpa-sec-valid even though the beacon + M1 + M2 are all present and well-paired.
+// Fail-before/pass-after: without the ESSID guard this is wpa-sec-valid and re-uploads forever.
+void test_hidden_ssid_four_way_is_not_wpasec_valid(void) {
+    HandshakeCollector c(kBssid);
+    ingestVec(c, buildBeacon(kBssid, ""));  // hidden network: empty SSID element.
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM1, true));
+    ingestVec(c, buildEapol(kBssid, kClient, sapper_test::kKeyInfoM2, false));
+    TEST_ASSERT_TRUE(c.has(HandshakeMessage::M1) && c.has(HandshakeMessage::M2) && c.hasBeacon());
+    TEST_ASSERT_EQUAL_STRING("", c.handshake().ssid);
+    TEST_ASSERT_FALSE(c.isWpaSecValid());  // empty ESSID: uncrackable, must not be a terminal.
+}
+
+// ADR-0146: a hidden-SSID AP's clientless-PMKID M1 is NOT PMKID-valid — the exact field-observed
+// stale-reject capture (beacon empty SSID + a valid PMKID KDE). The PMKID needs the ESSID to crack.
+void test_hidden_ssid_pmkid_m1_is_not_pmkid_valid(void) {
+    HandshakeCollector c(kBssid);
+    ingestVec(c, buildBeacon(kBssid, ""));  // hidden network.
+    ingestVec(c, buildPmkidM1(kBssid, kClient, kPmkid));
+    TEST_ASSERT_TRUE(c.has(HandshakeMessage::M1) && c.hasBeacon());
+    TEST_ASSERT_EQUAL_STRING("", c.handshake().ssid);
+    TEST_ASSERT_FALSE(c.isPmkidValid());  // empty ESSID: no WPA*01 line and wpa-sec rejects it.
+}
+
 // ADR-0115 pairing: a beacon + M1 + M2 whose M1 and M2 come from DIFFERENT stations is not
 // wpa-sec-valid, even though all three messages are present. This is the solicited-PMKID / crowded-RF
 // mispair (our M1 addressed to a spoofed STA, an ambient client's M2) that wpa-sec rejects. Presence
@@ -348,6 +372,8 @@ int main(int, char**) {
     RUN_TEST(test_beacon_plus_plain_m1_is_not_pmkid_valid);
     RUN_TEST(test_pmkid_m1_without_beacon_is_not_pmkid_valid);
     RUN_TEST(test_four_way_is_wpasec_valid_and_not_pmkid);
+    RUN_TEST(test_hidden_ssid_four_way_is_not_wpasec_valid);
+    RUN_TEST(test_hidden_ssid_pmkid_m1_is_not_pmkid_valid);
     RUN_TEST(test_mismatched_client_m1_m2_is_not_wpasec_valid);
     RUN_TEST(test_mismatched_replay_m1_m2_is_not_wpasec_valid);
     RUN_TEST(test_matched_client_and_replay_is_wpasec_valid);

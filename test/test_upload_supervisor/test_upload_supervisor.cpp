@@ -512,8 +512,11 @@ void test_a_successful_enqueue_publishes_handshake_captured_with_identity(void) 
     TEST_ASSERT_EQUAL_STRING("Net", sink.captures[0].ssid);  // the beacon's SSID, carried for the banner.
 }
 
-void test_a_hidden_network_capture_carries_an_empty_ssid(void) {
-    // A hidden AP beacons no SSID, so the fact carries an empty ssid (the banner falls back to BSSID).
+void test_a_hidden_network_capture_is_not_uploadable(void) {
+    // ADR-0146: a hidden AP (empty beacon ESSID) is uncrackable by both backends, so its capture is neither
+    // wpa-sec-valid nor PMKID-valid and is NOT enqueued — no capture fact is published and the queue stays
+    // empty. This closes the field bug where a hidden capture re-uploaded to wpa-sec forever. Fail-before:
+    // the old predicates accepted it, so it was enqueued and a fact published.
     UploadSupervisorConfig config;
     config.drainThreshold = 100;
     EventBus bus;
@@ -532,8 +535,8 @@ void test_a_hidden_network_capture_carries_an_empty_ssid(void) {
     collector.ingest(m2.data(), static_cast<uint16_t>(m2.size()));
     rig.supervisor.onCaptureReady(collector.handshake());
 
-    TEST_ASSERT_EQUAL_size_t(1, sink.captures.size());
-    TEST_ASSERT_EQUAL_STRING("", sink.captures[0].ssid);
+    TEST_ASSERT_EQUAL_size_t(0, sink.captures.size());  // not uploadable -> no fact.
+    TEST_ASSERT_EQUAL_size_t(0, rig.store.size());      // and nothing enqueued.
 }
 
 void test_a_failed_enqueue_publishes_no_capture_fact(void) {
@@ -1006,10 +1009,13 @@ void test_pwncrack_already_submitted_skips_only_pwncrack(void) {
     TEST_ASSERT_TRUE(wpaSubmitted.isSubmitted(x.data()));     // wpa-sec now recorded it too.
 }
 
-void test_pwncrack_underivable_capture_does_not_block_removal(void) {
-    // A hidden-SSID capture has no hc22000 line, so pwncrack can never take it. It must not block removal:
-    // pwncrack is treated terminal (counted underivable, not uploaded, not recorded submitted) while
-    // wpa-sec still uploads the pcap and the capture is removed once wpa-sec is done (ADR-0109 #2/#3).
+void test_a_hidden_capture_reaches_neither_backend(void) {
+    // ADR-0146 at the two-backend level: a hidden-SSID capture is uncrackable by BOTH wpa-sec (hcx needs
+    // the ESSID) and pwncrack (no hc22000 line, ADR-0108), so it is rejected at validity and never enqueued
+    // — nothing reaches either uploader and nothing is submitted. This supersedes the former
+    // "underivable-does-not-block-removal" scenario (ADR-0109 #46b): with hidden captures no longer valid,
+    // every *enqueued* capture now has a derivable hashline, so that defensive branch is unreachable by a
+    // valid capture. Fail-before: the old predicates enqueued the hidden capture and wpa-sec re-uploaded it.
     UploadSupervisorConfig config;
     config.drainThreshold = 1;
     config.settleMs = 5;
@@ -1029,15 +1035,15 @@ void test_pwncrack_underivable_capture_does_not_block_removal(void) {
     rig.start(0);
 
     const auto hidden = bssidN(9);
-    rig.supervisor.onCaptureReady(makeHiddenHandshake(hidden.data()));
+    rig.supervisor.onCaptureReady(makeHiddenHandshake(hidden.data()));  // NotUploadable -> not enqueued.
     rig.supervisor.tick(100);
     rig.supervisor.tick(106);
 
-    TEST_ASSERT_EQUAL_UINT32(1, rig.uploader.calls.size());                      // wpa-sec uploaded the pcap,
-    TEST_ASSERT_EQUAL_UINT32(0, pwnUploader.calls.size());                       // pwncrack had nothing to send,
-    TEST_ASSERT_EQUAL_UINT32(1, rig.supervisor.lastDrain().pwncrackUnderivable); // counted underivable,
-    TEST_ASSERT_EQUAL_UINT32(0, rig.store.size());                               // and the capture was removed.
-    TEST_ASSERT_FALSE(pwnSubmitted.isSubmitted(hidden.data()));                  // underivable is not a submission.
+    TEST_ASSERT_EQUAL_UINT32(0, rig.uploader.calls.size());      // wpa-sec never saw it,
+    TEST_ASSERT_EQUAL_UINT32(0, pwnUploader.calls.size());       // pwncrack never saw it,
+    TEST_ASSERT_EQUAL_size_t(0, rig.store.size());               // nothing was enqueued,
+    TEST_ASSERT_FALSE(wpaSubmitted.isSubmitted(hidden.data()));  // and neither backend recorded a submission.
+    TEST_ASSERT_FALSE(pwnSubmitted.isSubmitted(hidden.data()));
 }
 
 int main(int, char**) {
@@ -1056,7 +1062,7 @@ int main(int, char**) {
     RUN_TEST(test_a_sync_not_due_never_forces_a_window);
     RUN_TEST(test_a_drain_cycle_publishes_start_and_completion_facts_on_the_bus);
     RUN_TEST(test_a_successful_enqueue_publishes_handshake_captured_with_identity);
-    RUN_TEST(test_a_hidden_network_capture_carries_an_empty_ssid);
+    RUN_TEST(test_a_hidden_network_capture_is_not_uploadable);
     RUN_TEST(test_a_failed_enqueue_publishes_no_capture_fact);
     RUN_TEST(test_a_live_window_flushes_the_notifier_and_an_offline_cycle_does_not);
     RUN_TEST(test_a_cracked_bssids_capture_is_dropped_never_uploaded);
@@ -1070,6 +1076,6 @@ int main(int, char**) {
     RUN_TEST(test_pwncrack_pmkid_capture_uploads_as_wpa01_line);
     RUN_TEST(test_pwncrack_rejection_keeps_capture_without_reuploading_wpasec);
     RUN_TEST(test_pwncrack_already_submitted_skips_only_pwncrack);
-    RUN_TEST(test_pwncrack_underivable_capture_does_not_block_removal);
+    RUN_TEST(test_a_hidden_capture_reaches_neither_backend);
     return UNITY_END();
 }

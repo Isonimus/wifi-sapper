@@ -46,11 +46,16 @@ constexpr int8_t kRssiUnset = INT8_MIN;
 /// channel it was heard on when that element is absent (0 only if neither was known).
 struct DiscoveredAp {
     uint8_t bssid[6] = {0};
-    char ssid[33] = {0};  ///< Empty for a hidden network.
+    char ssid[33] = {0};  ///< Empty for a hidden network, or when the first-sighting beacon's SSID was unparseable.
     uint8_t channel = 0;
     bool isOpen = false;   ///< Open (unencrypted) BSS from the beacon Privacy bit — skipped in the hunt (ADR-0063).
+    /// Confirmed hidden: the first-sighting beacon carried a *well-formed zero-length* SSID element (ADR-0146).
+    /// False when the SSID is known non-empty AND when the beacon's SSID was unparseable (malformed/truncated):
+    /// an undecidable read fails toward capturing (like isOpen/pmf), never toward a hard skip, so a named AP
+    /// whose first beacon was corrupt is still targeted (the collector re-parses the SSID over the dwell).
     bool pmfRequired = false;  ///< RSN IE mandates Protected Management Frames (MFPR) — deauth is suppressed (ADR-0126).
     int8_t rssi = kRssiUnset;  ///< Discovery-time (first-sighting) RSSI from the seam — orders the hunt (ADR-0068).
+    bool ssidHidden = false;   ///< Confirmed-hidden flag; see the doc above (ADR-0146).
 };
 
 /**

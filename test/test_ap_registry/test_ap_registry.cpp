@@ -122,6 +122,34 @@ void test_hidden_ssid_ap_is_recorded_with_empty_name(void) {
     TEST_ASSERT_EQUAL_UINT8(6, reg.at(0).channel);
 }
 
+void test_confirmed_hidden_ssid_sets_the_hidden_flag(void) {
+    // ADR-0146: a well-formed zero-length SSID element is a confirmed-hidden AP, so ssidHidden is set
+    // (target selection skips it). A named AP leaves it false. Fail-before: the flag did not exist.
+    ApRegistry reg;
+    deliver(reg, buildBeacon(kApA, "", /*channel=*/6));      // confirmed hidden (zero-length SSID IE).
+    deliver(reg, buildBeacon(kApB, "Named", /*channel=*/1)); // named.
+    const int a = findAp(reg, kApA);
+    const int b = findAp(reg, kApB);
+    TEST_ASSERT_TRUE(a >= 0 && b >= 0);
+    TEST_ASSERT_EQUAL_STRING("", reg.at(a).ssid);
+    TEST_ASSERT_TRUE(reg.at(a).ssidHidden);   // parsed zero-length -> confirmed hidden.
+    TEST_ASSERT_FALSE(reg.at(b).ssidHidden);  // a named AP is not hidden.
+}
+
+void test_malformed_first_beacon_leaves_hidden_flag_false(void) {
+    // ADR-0146 fail-toward-capturing: a beacon whose SSID is unparseable (truncated before the SSID IE)
+    // records an empty ssid BUT ssidHidden=false — so a real named AP whose first-sighting beacon was
+    // corrupt is NOT hard-skipped as hidden (the registry is first-sighting-immutable, ADR-0068).
+    ApRegistry reg;
+    std::vector<uint8_t> truncated = buildBeacon(kApA, "RealName", /*channel=*/6);
+    truncated.resize(36);  // 24-byte mgmt header + 12-byte fixed body only: no SSID IE -> beaconSsid=false.
+    deliver(reg, truncated);
+    const int a = findAp(reg, kApA);
+    TEST_ASSERT_TRUE(a >= 0);                 // the AP is still discovered (BSSID present).
+    TEST_ASSERT_EQUAL_STRING("", reg.at(a).ssid);
+    TEST_ASSERT_FALSE(reg.at(a).ssidHidden);  // unparseable != confirmed-hidden: still a capture target.
+}
+
 void test_overflow_is_reported_not_silently_dropped(void) {
     ApRegistry reg;
     // Fill the table exactly, then push one more distinct BSSID past it.
@@ -288,6 +316,8 @@ int main(int, char**) {
     RUN_TEST(test_out_of_band_ds_channel_falls_back_to_sweep_channel);
     RUN_TEST(test_non_beacon_frame_does_not_discover_an_ap);
     RUN_TEST(test_hidden_ssid_ap_is_recorded_with_empty_name);
+    RUN_TEST(test_confirmed_hidden_ssid_sets_the_hidden_flag);
+    RUN_TEST(test_malformed_first_beacon_leaves_hidden_flag_false);
     RUN_TEST(test_records_open_flag_from_privacy_bit);
     RUN_TEST(test_records_pmf_required_flag_from_rsn_ie);
     RUN_TEST(test_plain_encrypted_ap_is_not_pmf_required);
