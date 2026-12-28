@@ -179,6 +179,19 @@ void ScreenToastSurface::render(uint32_t nowMs) {
         view.huntHasM4 = snap.hasM4;
         view.huntRssi = snap.rssi;       // coarse bucket (ADR-0116 #5); dither within a bucket forces no redraw.
         view.huntHasPmkid = snap.hasPmkid;  // the clientless PMKID badge (ADR-0110 / ADR-0116 #4).
+        // Target-exhaustion warning (slice-0145), debounced: the engine's per-cycle targetsExhausted bool
+        // can blip true for one empty sweep, so only raise the banner once it has held continuously for
+        // kExhaustionDebounceMs. Track the streak start here (render() has the clock; the snapshot is
+        // deliberately clockless). A drop back to not-exhausted clears the streak and the flag at once.
+        if (snap.targetsExhausted) {
+            if (!exhaustedTracking_) {
+                exhaustedTracking_ = true;
+                exhaustedSinceMs_ = nowMs;
+            }
+            view.huntExhausted = reached(nowMs, exhaustedSinceMs_ + kExhaustionDebounceMs);
+        } else {
+            exhaustedTracking_ = false;
+        }
     }
     // Battery icon (ADR-0091): shown only when a gauge is wired and the reading is a real bucket; an
     // uncalibrated/absent gauge stays Unknown and hidden, never a guessed level. Only the bucket is in the

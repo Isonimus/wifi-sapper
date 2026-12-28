@@ -75,6 +75,10 @@ struct ScreenView {
     bool huntHasM4 = false;
     RssiLevel huntRssi = RssiLevel::Unknown;  ///< Target signal, coarse bucket (ADR-0116 #5); Unknown hides it.
     bool huntHasPmkid = false;                ///< The clientless PMKID badge lights (ADR-0110 / ADR-0116 #4).
+    bool huntExhausted = false;               ///< No eligible targets remain (all cracked/submitted/open/cooled):
+                                              ///< the SCAN line shows a warning so a scanning board explains itself
+                                              ///< (slice-0145). Debounced in the surface; drawn in the body region
+                                              ///< (never over the armed-TX header chips, ADR-0116 clause d).
 
     // --- Armed-TX indicator (ADR-0116 decision 6): whether the unit is actively transmitting, a persistent
     // header indicator the CAPTURED/CRACKED banner must never occlude. Static from the provisioning record,
@@ -100,6 +104,7 @@ struct ScreenView {
                huntDiscovered == o.huntDiscovered && huntHasBeacon == o.huntHasBeacon &&
                huntHasM1 == o.huntHasM1 && huntHasM2 == o.huntHasM2 && huntHasM3 == o.huntHasM3 &&
                huntHasM4 == o.huntHasM4 && huntRssi == o.huntRssi && huntHasPmkid == o.huntHasPmkid &&
+               huntExhausted == o.huntExhausted &&
                std::strcmp(huntSsid, o.huntSsid) == 0 &&
                std::strcmp(huntBssid, o.huntBssid) == 0 &&
                armedDeauth == o.armedDeauth && armedSolicit == o.armedSolicit &&

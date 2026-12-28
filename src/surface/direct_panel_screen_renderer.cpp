@@ -132,6 +132,7 @@ bool huntFieldsDiffer(const ScreenView& a, const ScreenView& b) {
            a.huntDiscovered != b.huntDiscovered || a.huntHasBeacon != b.huntHasBeacon ||
            a.huntHasM1 != b.huntHasM1 || a.huntHasM2 != b.huntHasM2 || a.huntHasM3 != b.huntHasM3 ||
            a.huntHasM4 != b.huntHasM4 || a.huntHasPmkid != b.huntHasPmkid ||
+           a.huntExhausted != b.huntExhausted ||
            std::strcmp(a.huntSsid, b.huntSsid) != 0 || std::strcmp(a.huntBssid, b.huntBssid) != 0;
 }
 
@@ -273,6 +274,15 @@ void DirectPanelScreenRenderer::drawHuntLine(const ScreenView& view) {
 
     if (view.huntPhase == HuntPhase::Discovering) {
         char line[40];
+        // Target-exhaustion warning (slice-0145, ADR-0116 clause d): no eligible target remains (every AP
+        // cracked/submitted/open/cooled), so the board scans forever by design — say so, in warning amber,
+        // on the SCAN line (body region, never over the armed-TX header chips). Normal scanning stays cyan.
+        if (view.huntExhausted) {
+            std::snprintf(line, sizeof(line), "SCAN ch%u  no targets",
+                          static_cast<unsigned>(view.huntChannel));
+            display_.drawText(kMargin, kHuntY, line, kAmber, kLineSize);
+            return;
+        }
         std::snprintf(line, sizeof(line), "SCAN ch%u  %lu seen", static_cast<unsigned>(view.huntChannel),
                       static_cast<unsigned long>(view.huntDiscovered));
         display_.drawText(kMargin, kHuntY, line, kCyan, kLineSize);

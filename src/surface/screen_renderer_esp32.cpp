@@ -298,6 +298,16 @@ void Esp32ScreenRenderer::drawHuntLine(const ScreenView& view) {
 
     if (view.huntPhase == HuntPhase::Discovering) {
         char line[40];
+        // Target-exhaustion warning (slice-0145, ADR-0116 clause d): when no eligible target remains (every
+        // AP cracked/submitted/open/cooled), the board scans forever by design — say so, in warning amber,
+        // so a healthy-but-idle HUD is not read as a hang. The warning sits on the SCAN line (the body
+        // region), never over the armed-TX header chips. Normal scanning stays the cyan "N seen" line.
+        if (view.huntExhausted) {
+            std::snprintf(line, sizeof(line), "SCAN ch%u  no targets",
+                          static_cast<unsigned>(view.huntChannel));
+            display_.drawText(L.margin, L.huntY, line, kAmber, L.lineSize);
+            return;
+        }
         std::snprintf(line, sizeof(line), "SCAN ch%u  %lu seen", static_cast<unsigned>(view.huntChannel),
                       static_cast<unsigned long>(view.huntDiscovered));
         display_.drawText(L.margin, L.huntY, line, kCyan, L.lineSize);

@@ -234,7 +234,11 @@ hard fault shows solid:
 
 **Screen** (boards with a panel). The HUD title carries the product name and firmware version; below
 it the HUD shows the current target and its Beacon/M1–M4 handshake progress while hunting, a banner
-when a handshake is captured, and a toast when a password is recovered. A coarse **battery icon** sits
+when a handshake is captured, and a toast when a password is recovered. When every network in range has
+already been cracked or submitted (or is open, or briefly cooling down), the hunt has nothing left to
+capture and keeps re-scanning by design; after a few seconds the scan line turns amber and reads "no
+targets" so this is not mistaken for a hang, and reverts as soon as a fresh target appears. A coarse
+**battery icon** sits
 top-right on a board whose battery divider has been measured (the M5StickC Plus2 today; it reads the
 cell voltage and shows a four-segment charge level), so a field unit's remaining power is visible at a
 glance. The layout adapts to the panel size, so a larger panel (e.g. the T-embed's 320x170) uses the

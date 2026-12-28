@@ -58,6 +58,12 @@ struct HuntSnapshot {
     bool hasM4 = false;
     RssiLevel rssi = RssiLevel::Unknown;  ///< Coarse signal of the capturing target (ADR-0116 #5); bucketed.
     bool hasPmkid = false;                ///< The held M1 carries a PMKID KDE — the clientless terminal (ADR-0110).
+    /// The last completed target selection found no eligible candidate — every discovered AP is
+    /// open/cracked/submitted or in cooldown, so the engine sits in correct endless re-discovery
+    /// (ADR-0028/-0030/-0130). Cosmetic: the HUD debounces it into a "no targets" warning so a scanning
+    /// board explains itself (slice-0145). Distinct from ordinary end-of-cycle re-discovery, where
+    /// eligible APs remain but have all been attempted this cycle — that leaves this false.
+    bool targetsExhausted = false;
 
     /// How many of the five handshake pieces (Beacon + M1..M4) are present — the progress-bar numerator.
     uint8_t collectedCount() const {

@@ -198,6 +198,56 @@ void test_rssi_bucket_is_edge_compared_so_dither_forces_no_redraw(void) {
     TEST_ASSERT_EQUAL_size_t(afterBegin + 1, r.renderCount());  // exactly one redraw.
 }
 
+void test_target_exhaustion_warning_is_debounced_then_clears(void) {
+    // slice-0145 DoD scenario 3: the engine's targetsExhausted bool raises ScreenView::huntExhausted only
+    // after it has held continuously for kExhaustionDebounceMs (10 s), so a one-sweep blip does not flash
+    // the banner; a return to not-exhausted clears it at once. Fail-before: the field does not exist.
+    FakeScreenRenderer r;
+    ScreenToastSurface s(r);
+    FakeHuntSnapshotSource src;
+    src.snapshot.phase = HuntPhase::Discovering;
+    src.snapshot.targetsExhausted = true;
+    s.setHuntSource(src);
+    s.begin(0);
+    TEST_ASSERT_FALSE(r.last().huntExhausted);  // just entered the streak: under the debounce window.
+
+    s.tick(9999);
+    TEST_ASSERT_FALSE(r.last().huntExhausted);  // one millisecond short of the window: still suppressed.
+
+    s.tick(10000);
+    TEST_ASSERT_TRUE(r.last().huntExhausted);  // the streak has held for the full window: raise the warning.
+
+    src.snapshot.targetsExhausted = false;  // a target became eligible again.
+    s.tick(10100);
+    TEST_ASSERT_FALSE(r.last().huntExhausted);  // cleared immediately, no linger.
+}
+
+void test_a_transient_empty_sweep_restarts_the_debounce(void) {
+    // The debounce is continuous, not cumulative: an exhausted streak that drops before the window resets
+    // the clock, so a later streak must itself hold the full window. A momentary empty sweep never flashes.
+    FakeScreenRenderer r;
+    ScreenToastSurface s(r);
+    FakeHuntSnapshotSource src;
+    src.snapshot.phase = HuntPhase::Discovering;
+    src.snapshot.targetsExhausted = true;
+    s.setHuntSource(src);
+    s.begin(0);
+
+    s.tick(5000);                             // 5 s into a streak: not yet raised.
+    TEST_ASSERT_FALSE(r.last().huntExhausted);
+    src.snapshot.targetsExhausted = false;    // the streak breaks before the window.
+    s.tick(6000);
+    TEST_ASSERT_FALSE(r.last().huntExhausted);
+
+    src.snapshot.targetsExhausted = true;     // a fresh streak starts at 7000.
+    s.tick(7000);
+    TEST_ASSERT_FALSE(r.last().huntExhausted);
+    s.tick(16999);                            // 9999 ms into the fresh streak: still suppressed.
+    TEST_ASSERT_FALSE(r.last().huntExhausted);
+    s.tick(17000);                            // the fresh streak has now held the full window.
+    TEST_ASSERT_TRUE(r.last().huntExhausted);
+}
+
 void test_sync_line_reflects_the_last_sync(void) {
     FakeScreenRenderer r;
     ScreenToastSurface s(r);
@@ -534,6 +584,8 @@ int main(int, char**) {
     RUN_TEST(test_hunt_line_filters_a_nonprintable_ssid_byte);
     RUN_TEST(test_hunt_line_shows_idle_when_source_reports_not_hunting);
     RUN_TEST(test_no_hunt_source_hides_the_live_line_but_changes_still_render);
+    RUN_TEST(test_target_exhaustion_warning_is_debounced_then_clears);
+    RUN_TEST(test_a_transient_empty_sweep_restarts_the_debounce);
     RUN_TEST(test_heartbeat_toggles_so_a_live_hud_is_not_a_frozen_one);
     RUN_TEST(test_renders_only_when_the_view_changes);
     RUN_TEST(test_nonprintable_essid_byte_is_filtered_before_display);

@@ -821,6 +821,89 @@ void test_all_cracked_degrades_to_rediscovery_not_a_spin(void) {
     TEST_ASSERT_EQUAL_UINT32(0, observer.captured.size());  // nothing was captured.
 }
 
+// --- target-exhaustion snapshot flag (slice-0145, ADR-0033/ADR-0116) --------------------------------
+
+void test_snapshot_reports_targets_exhausted_when_all_filtered(void) {
+    // slice-0145 DoD scenario 1: every discovered AP is cracked, so selection finds no eligible candidate
+    // and falls through to re-discovery; the snapshot reports targetsExhausted so the HUD can warn the
+    // operator the board scans by design, not by hang. Fail-before: the field does not exist pre-slice.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeCrackedLookup lookup;
+    lookup.markCracked(kApA);
+    lookup.markCracked(kApB);
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig());
+    engine.setCrackedLookup(lookup);
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(buildBeacon(kApA, "Alpha", 1));
+    sniffer.deliver(buildBeacon(kApB, "Bravo", 6));
+    engine.tick(30);  // discovery ends -> quiesce toward capture.
+    engine.tick(35);  // settle elapsed -> both cracked, no eligible target -> re-discover, exhausted.
+
+    TEST_ASSERT_EQUAL(static_cast<int>(HuntEngine::Phase::Discovering), static_cast<int>(engine.phase()));
+    TEST_ASSERT_TRUE(engine.huntSnapshot().targetsExhausted);
+}
+
+void test_normal_end_of_cycle_rediscovery_is_not_exhaustion(void) {
+    // slice-0145 DoD scenario 2: two uncracked APs are each captured this cycle (so rehabilitated -
+    // uncooled - by ADR-0130's capture-clears-the-cooldown), then the cycle re-discovers because both are
+    // already attempted-this-cycle. Eligible APs remain, so this is ordinary cycling, NOT exhaustion: the
+    // flag stays false. It is also false while a target is being captured (a target was selectable).
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig());
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(buildBeacon(kApA, "Alpha", 1));
+    sniffer.deliver(buildBeacon(kApB, "Bravo", 6));
+    engine.tick(30);  // discovery ends -> quiesce.
+    engine.tick(35);  // settle elapsed -> capturing the first target.
+    TEST_ASSERT_EQUAL(static_cast<int>(HuntEngine::Phase::Capturing), static_cast<int>(engine.phase()));
+    TEST_ASSERT_FALSE(engine.huntSnapshot().targetsExhausted);  // a target was selectable -> not exhausted.
+
+    // Capture the first target, advance, capture the second, advance -> end-of-cycle re-discovery.
+    deliverHandshake(sniffer, engine.capturingBssid(), sniffer.currentChannel);
+    engine.tick(36);  // valid -> quiesce toward report+advance.
+    engine.tick(41);  // settle -> report, advance to the second target.
+    TEST_ASSERT_EQUAL(static_cast<int>(HuntEngine::Phase::Capturing), static_cast<int>(engine.phase()));
+    deliverHandshake(sniffer, engine.capturingBssid(), sniffer.currentChannel);
+    engine.tick(42);  // valid -> quiesce toward report+advance.
+    engine.tick(47);  // settle -> report, advance -> both attempted, both uncooled -> re-discover.
+
+    TEST_ASSERT_EQUAL(static_cast<int>(HuntEngine::Phase::Discovering), static_cast<int>(engine.phase()));
+    TEST_ASSERT_EQUAL_UINT32(2, observer.captured.size());  // both captured.
+    TEST_ASSERT_FALSE(engine.huntSnapshot().targetsExhausted);  // eligible APs remain -> not a hang warning.
+}
+
+void test_an_empty_sweep_clears_a_prior_exhaustion(void) {
+    // slice-0145 regression: targetsExhausted is scoped to a NON-EMPTY pool that is all-filtered. A later
+    // sweep that discovers zero APs resumes straight to Discovering (Resume::Discovering) and never reaches
+    // doStartCapturing, so a prior all-cracked cycle's `true` must not persist into the empty-pool cycle.
+    // Fail-before: without the targetCount_==0 clear, the flag stays true from the exhausted cycle.
+    FakeRadioSniffer sniffer;
+    RecordingObserver observer;
+    ApRegistry registry;
+    FakeCrackedLookup lookup;
+    lookup.markCracked(kApA);
+    lookup.markCracked(kApB);
+    HuntEngine engine(sniffer, registry, observer, kHopChannels, 3, testConfig());
+    engine.setCrackedLookup(lookup);
+
+    TEST_ASSERT_TRUE(engine.begin(0));
+    sniffer.deliver(buildBeacon(kApA, "Alpha", 1));
+    sniffer.deliver(buildBeacon(kApB, "Bravo", 6));
+    engine.tick(30);  // discovery ends -> quiesce.
+    engine.tick(35);  // both cracked -> exhausted true, re-discover (phaseDeadline 35 + 30 = 65).
+    TEST_ASSERT_TRUE(engine.huntSnapshot().targetsExhausted);
+
+    // The next sweep finds nothing (no beacons delivered): targetCount_ becomes 0 at the deadline.
+    engine.tick(65);  // empty sweep -> Resume::Discovering, exhausted must be cleared (empty != exhausted).
+    TEST_ASSERT_FALSE(engine.huntSnapshot().targetsExhausted);
+}
+
 // --- skip-open: never target an open network (slice-0064 Scenarios A, B; ADR-0063 #29) --------------
 
 void test_open_ap_is_never_targeted_but_encrypted_one_is(void) {
@@ -1792,6 +1875,9 @@ int main(int, char**) {
     RUN_TEST(test_cracked_ap_is_never_targeted_but_uncracked_one_is);
     RUN_TEST(test_with_no_lookup_every_ap_is_targeted);
     RUN_TEST(test_all_cracked_degrades_to_rediscovery_not_a_spin);
+    RUN_TEST(test_snapshot_reports_targets_exhausted_when_all_filtered);
+    RUN_TEST(test_normal_end_of_cycle_rediscovery_is_not_exhaustion);
+    RUN_TEST(test_an_empty_sweep_clears_a_prior_exhaustion);
     RUN_TEST(test_open_ap_is_never_targeted_but_encrypted_one_is);
     RUN_TEST(test_all_open_degrades_to_rediscovery_not_a_spin);
     RUN_TEST(test_submitted_ap_is_never_targeted_but_unsubmitted_one_is);

@@ -10,6 +10,10 @@ each `v*` tag, ADR-0095); this file is the curated human narrative. A live docum
 
 ---
 
+## Unreleased
+
+- **A board with a screen now says why it is only scanning when it has run out of networks to attack.** When every network the appliance can see has already been cracked, already had a handshake submitted, is open (nothing to capture), or is briefly in its post-miss cooldown, the hunt correctly sits in endless re-discovery with nothing to capture: healthy behaviour, but on the HUD it looked identical to a hang (a silent SCAN line forever). The SCAN line now turns amber and reads "no targets" once that state has held for about ten seconds (a debounce, so a single empty sweep does not flash it), and returns to the normal "N seen" line the moment a fresh target appears. The note sits in the body of the HUD and never covers the armed-transmit indicators. Diagnosed on a StickS3 in a small, fully-cracked neighbourhood (slice-0145, ADR-0033/ADR-0116).
+
 ## 2026-12-19 (v0.5.2)
 
 - **A captured handshake can no longer be silently lost to a stray later frame on a busy or solicit-armed target.** The capture core keeps only the latest first and second handshake messages for the target, and checks they belong to one exchange at upload time, not when they arrive. So a good pair could form and then, inside the same brief interval before the capture was drained, a second client's second message (or a first message the clientless-PMKID solicitation elicited from the access point to our own spoofed address) would overwrite a half and flip the already-valid capture back to invalid: no bad upload resulted, but the handshake was quietly discarded and the hunt kept going as if nothing had been caught. Once a valid pair forms, both halves are now frozen for the rest of the capture window, so a late stray frame cannot clobber it; a still-incomplete capture keeps accumulating as before. Affects only what gets kept, not what gets uploaded (slice-0144, ADR-0143; ports the sibling Adversary v0.13.3 item (b), broadened to cover the solicited-first-message case).

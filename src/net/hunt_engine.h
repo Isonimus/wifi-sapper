@@ -316,6 +316,12 @@ private:
     uint8_t priorFailures(const uint8_t* bssid) const;
     /// Index of @p bssid in the packed per-target memory table, or -1 if not tracked (ADR-0130 #54).
     int indexOfMemory(const uint8_t* bssid) const;
+    /// Whether @p ap is a capturable target at @p nowMs: it passes the hard pre-filters (not open
+    /// ADR-0063, not cracked gate B ADR-0061, not submitted gate C ADR-0065) and is not in cooldown
+    /// (ADR-0130). Deliberately excludes the per-sweep attemptedThisCycle_ fairness mark — that is cycle
+    /// ordering, not eligibility. The single predicate both target selection and the exhaustion count read,
+    /// so they cannot drift (slice-0145). App task only (the cooldown read needs nowMs).
+    bool isSelectable(const DiscoveredAp& ap, uint32_t nowMs) const;
     /// Insert @p bssid into the memory table (attempts 0, no cooldown), evicting the soonest-eligible
     /// entry if it is full; returns its index (ADR-0130 #54). Eviction fails toward attempting — see
     /// kMaxTargetMemoryEntries.
@@ -379,6 +385,13 @@ private:
     };
     TargetMemory memory_[kMaxTargetMemoryEntries];
     size_t memoryCount_ = 0;  // occupied entries, packed in [0, memoryCount_).
+
+    /// Whether the last completed selection found zero eligible targets — the frozen pool is non-empty but
+    /// every AP is hard-filtered or cooled (slice-0145). Set at the doStartCapturing fall-through (only when
+    /// no AP is selectable at all, not when eligible APs merely remain unattempted), cleared on a successful
+    /// selection. Read cosmetically by huntSnapshot() on the app task; a HUD debounce turns it into the
+    /// "no targets" warning. In-memory, no persistence.
+    bool targetsExhausted_ = false;
 
     /// Per-sweep "already attempted this enumeration cycle" marks, indexed by registry position (ADR-0130
     /// #54). The registry is frozen for a capture cycle (append-only, snapshotted at targetCount_), so the

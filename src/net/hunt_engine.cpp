@@ -87,17 +87,11 @@ void HuntEngine::doStartCapturing(uint32_t nowMs) {
         for (size_t i = 0; i < targetCount_; ++i) {
             if (attemptedThisCycle_[i]) continue;  // this AP already had its turn this enumeration cycle.
             const DiscoveredAp& ap = registry_.at(i);
-            // Hard pre-filters, orthogonal to the score (ADR-0130): each is a correctness skip removing the
-            // candidate outright, never a score term. An open BSS has no WPA 4-way (ADR-0063 #29); a
-            // cracked (gate B, ADR-0061 #28) or submitted (gate C, ADR-0065 #30) one is done. Gates B/C
-            // are off by default (unset lookup = target every AP).
-            if (ap.isOpen) continue;
-            if (crackedLookup_ != nullptr && crackedLookup_->isCracked(ap.bssid)) continue;
-            if (submittedLookup_ != nullptr && submittedLookup_->isSubmitted(ap.bssid)) continue;
-            // Exponential-backoff cooldown (ADR-0130 #54): a repeatedly-empty AP is hard-skipped until its
-            // widening cooldown expires. The one skip, always bounded (<= kMaxCooldownMs), so the AP is
-            // always re-attempted — never a permanent forfeit.
-            if (cooldownActive(ap.bssid, nowMs)) continue;
+            // Hard pre-filters + cooldown, orthogonal to the score (ADR-0130): each is a correctness skip
+            // removing the candidate outright, never a score term (open ADR-0063, cracked gate B ADR-0061,
+            // submitted gate C ADR-0065, exponential-backoff cooldown ADR-0130 #54). Shared with the
+            // exhaustion count via isSelectable so the two can never drift (slice-0145).
+            if (!isSelectable(ap, nowMs)) continue;
             // Read the client signal fresh from this sweep's registry count (ADR-0128), not a latch: the
             // Sapper accumulates observed clients during the discovery sweep itself, so the count is in hand
             // at selection with no prior-window carry (ADR-0130 divergence from the sibling's lock-time latch).
@@ -154,11 +148,22 @@ void HuntEngine::doStartCapturing(uint32_t nowMs) {
             qosNullDueMs_ = nowMs;  // armed: fire the first QoS-Null burst on the first Capturing tick.
             btmInjectedThisTarget_ = false;  // one BTM per target lock (ADR-0134); a fresh lock may fire again.
             btmDueMs_ = nowMs + config_.btmInitialDelayMs;  // the one-shot BTM waits out the initial delay.
+            targetsExhausted_ = false;  // a target was selectable, so not exhausted (slice-0145).
             return;
         }
         // Radio rejected this target's channel — never capture off-channel; it is marked attempted, so loop
         // on to the next-best candidate.
     }
+    // No capturable target remained this cycle. Distinguish genuine exhaustion (every discovered AP is
+    // hard-filtered or cooled) from ordinary end-of-cycle cycling (eligible APs remain but are all marked
+    // attemptedThisCycle_): re-scan the pool ignoring the fairness mark via the same isSelectable predicate
+    // the loop used. Zero selectable over a non-empty pool is exhaustion — the cosmetic signal the HUD
+    // debounces into a "no targets" warning (slice-0145). This read is harmless to repeat each fall-through.
+    bool anySelectable = false;
+    for (size_t i = 0; i < targetCount_ && !anySelectable; ++i) {
+        if (isSelectable(registry_.at(i), nowMs)) anySelectable = true;
+    }
+    targetsExhausted_ = (targetCount_ > 0 && !anySelectable);
     doEnterDiscovering(nowMs);  // no capturable target remained; sweep afresh (never a spin).
 }
 
@@ -190,6 +195,18 @@ bool HuntEngine::cooldownActive(const uint8_t* bssid, uint32_t nowMs) const {
 uint8_t HuntEngine::priorFailures(const uint8_t* bssid) const {
     const int idx = indexOfMemory(bssid);
     return idx < 0 ? 0 : memory_[static_cast<size_t>(idx)].attempts;
+}
+
+bool HuntEngine::isSelectable(const DiscoveredAp& ap, uint32_t nowMs) const {
+    // The hard pre-filters (orthogonal to the composite score, ADR-0130): open has no WPA 4-way (ADR-0063
+    // #29); cracked (gate B, ADR-0061 #28) or submitted (gate C, ADR-0065 #30) is done; gates B/C are off by
+    // default (unset lookup = target every AP). Then the exponential-backoff cooldown (ADR-0130 #54).
+    // No attemptedThisCycle_ here — eligibility, not cycle fairness (slice-0145).
+    if (ap.isOpen) return false;
+    if (crackedLookup_ != nullptr && crackedLookup_->isCracked(ap.bssid)) return false;
+    if (submittedLookup_ != nullptr && submittedLookup_->isSubmitted(ap.bssid)) return false;
+    if (cooldownActive(ap.bssid, nowMs)) return false;
+    return true;
 }
 
 int HuntEngine::insertMemory(const uint8_t* bssid) {
@@ -252,6 +269,13 @@ void HuntEngine::tick(uint32_t nowMs) {
                 // A new enumeration cycle: clear the per-sweep attempt marks so every AP gets a fresh turn
                 // (ADR-0130 #54). The per-BSSID cooldowns in memory_ persist across cycles by design.
                 for (size_t i = 0; i < kMaxDiscoveredAps; ++i) attemptedThisCycle_[i] = false;
+                // An empty sweep is "nothing in range", not "everything done": the targetsExhausted signal
+                // is scoped to a non-empty pool whose every AP is filtered/cooled (slice-0145). This branch
+                // resumes straight to Discovering and never reaches doStartCapturing (the only other writer
+                // of the flag), so clear it here or a prior all-filtered cycle's `true` would persist into a
+                // zero-AP cycle and keep the HUD warning up. Not cleared in doEnterDiscovering: that runs on
+                // every exhausted re-sweep too, which would reset the surface debounce and hide the banner.
+                if (targetCount_ == 0) targetsExhausted_ = false;
                 // Every phase change clears a sink, so it goes through one settle (ADR-0015 #4).
                 enterQuiesce(nowMs, targetCount_ == 0 ? Resume::Discovering : Resume::CaptureFromIndex);
             }
@@ -333,6 +357,7 @@ HuntSnapshot HuntEngine::huntSnapshot() const {
     snap.phase = phase_;
     snap.channel = parkedChannel_;
     snap.discovered = registry_.count();
+    snap.targetsExhausted = targetsExhausted_;  // cosmetic (slice-0145); set at the last selection fall-through.
     if (phase_ == Phase::Capturing) {
         const CapturedHandshake& hs = collector_.handshake();
         std::memcpy(snap.bssid, hs.bssid, sizeof(snap.bssid));

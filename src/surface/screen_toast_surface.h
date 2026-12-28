@@ -93,6 +93,11 @@ private:
     /// How often the gauge is sampled. Charge moves over minutes, so a few-second cadence is ample and
     /// keeps the ADC off the per-tick hot path; the pure hysteresis then suppresses boundary flicker.
     static constexpr uint32_t kBatterySampleIntervalMs = 5000;
+    /// How long the engine must report targetsExhausted continuously before the HUD raises the "no targets"
+    /// warning (slice-0145). Roughly two to three empty discovery sweeps (the discover window is seconds),
+    /// so a single transient empty sweep does not flash the banner. Architecture-derived; tuning deferred
+    /// (LEDGER), like the dwell/backoff/heartbeat constants.
+    static constexpr uint32_t kExhaustionDebounceMs = 10000;
 
     /// The resting status a completed drain implies — the same reading LedStatusSurface uses (ADR-0025
     /// decision 4). Duplicated rather than shared: this is the second reader, not the third (LEDGER).
@@ -116,6 +121,8 @@ private:
     BatteryLevel batteryLevel_ = BatteryLevel::Unknown;  ///< Last sampled bucket (also the hysteresis anchor).
     uint32_t batteryCellMv_ = 0;                   ///< Last sampled cell millivolts, for the `[BATT]` line.
     uint32_t nextBatterySampleMs_ = 0;             ///< When the next gauge sample is due (the throttle).
+    bool exhaustedTracking_ = false;               ///< Currently inside a continuous targetsExhausted streak (slice-0145).
+    uint32_t exhaustedSinceMs_ = 0;                ///< When the current exhaustion streak began (the debounce anchor).
     ScreenStatus status_ = ScreenStatus::Booting;  ///< The base HUD status the drain facts set.
     uint32_t uploaded_ = 0;                        ///< This run's accepted + duplicate uploads.
     bool armedDeauth_ = false;                     ///< Deauth armed (ADR-0029): the red `D` header chip (ADR-0116 #6).
