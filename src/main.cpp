@@ -36,6 +36,9 @@
 #include "net/wifi_station.h"
 #include "surface/wordmark.h"
 #include "surface/boot_face_layout.h"
+#include "surface/battery_gauge_esp32.h"   // Esp32BatteryGauge — the ADC-pin gauge (ADR-0091).
+#include "surface/battery_gauge_m5pm1.h"   // M5Pm1BatteryGauge — the StickS3 I2C PMIC gauge (ADR-0149).
+#include "surface/battery_model.h"         // BatteryLevel, batteryLevel(), batteryLevelName, chargeStateName.
 #include "deauth_probe.h"
 #include "hunt_loop.h"
 #include "hunt_probe.h"
@@ -86,7 +89,22 @@ IDisplay& display() {
 constexpr uint16_t kBlack = 0x0000;
 constexpr uint16_t kWhite = 0xFFFF;
 constexpr uint16_t kGreen = 0x07E0;
-constexpr uint16_t kCyan = 0x07FF;  // the banner's tagline hue (slice-0097).
+constexpr uint16_t kCyan = 0x07FF;  // the banner's tagline hue (slice-0097); also the charging tint (ADR-0151).
+constexpr uint16_t kAmber = 0xFD20;  // Low-battery warning, matching the HUD palette (slice-0153).
+constexpr uint16_t kRed = 0xF800;    // Critical-battery warning, matching the HUD palette (slice-0153).
+
+/// Maintenance-panel battery-line colour: the panel sibling of the HUD's batteryFillColor (ADR-0151).
+/// Critical stays red even while charging, matching the HUD where red stays the Critical outline until
+/// charging lifts the cell to Low (§4 #63): the panel line is a single colour, so Critical must win it to
+/// keep the warning (the " (charging)" text suffix still shows the charge state). Charging then tints the
+/// non-critical levels cyan like the HUD fill; otherwise the level drives it (Low amber, else green).
+/// Duplicated at two sites, which the rule of three permits (§3); both are photographically-proven draw code.
+uint16_t maintenanceBatteryColor(BatteryLevel level, ChargeState charge) {
+    if (level == BatteryLevel::Critical) return kRed;
+    if (charge == ChargeState::Charging) return kCyan;
+    if (level == BatteryLevel::Low) return kAmber;
+    return kGreen;
+}
 
 // The shipped boot face (ADR-0041): a product splash, not a diagnostic. Name, firmware version, and a
 // one-line tagline, drawn with the drawText primitive slice-0026's HUD already proved on this panel.
@@ -183,10 +201,10 @@ bool maintenanceRequested() {
 /// The Maintenance status screen on a board with a panel (ADR-0039). Connection info + a count only —
 /// deliberately NOT the recovered PSKs: the panel is shoulder-surfable, so the passwords stay behind the
 /// AP passphrase on the dashboard (the security symmetry of decision 6). A NullDisplay makes it a no-op.
-void drawMaintenanceScreen(IDisplay& d, const char* ssid, const char* url, size_t recovered) {
+void drawMaintenanceScreen(IDisplay& d, const char* ssid, const char* url, size_t recovered,
+                           BatteryLevel battery, ChargeState charge) {
     d.fillScreen(kBlack);
-    // Resolution-aware (slice-0104): top-aligned title then body slots at the per-tier line pitch; body
-    // slot 3 is skipped so the "power-cycle" hint sits below the connection block with a visual gap.
+    // Resolution-aware (slice-0104): top-aligned title then body slots at the per-tier line pitch.
     const BootFaceLayout& layout = bootFaceLayoutFor(static_cast<int32_t>(d.height()));
     const int32_t bodyTop = layout.bodyTop();
     d.drawText(layout.margin, layout.margin, "MAINTENANCE", kWhite, layout.titleSize);
@@ -196,6 +214,16 @@ void drawMaintenanceScreen(IDisplay& d, const char* ssid, const char* url, size_
     d.drawText(layout.margin, bodyTop + layout.lineGap, url, kWhite, layout.bodySize);
     std::snprintf(line, sizeof(line), "%zu recovered", recovered);
     d.drawText(layout.margin, bodyTop + 2 * layout.lineGap, line, kGreen, layout.bodySize);
+    // Battery on slot 3 for an operator holding a parked unit (slice-0153, ADR-0091). On a gaugeless board
+    // the level is Unknown and the line is skipped, keeping slot 3 the blank gap below the connection block
+    // (so the "power-cycle" hint stays at slot 4 either way); on a gauge board it fills the gap, coloured by
+    // charge state (ADR-0151). No guessed level is ever shown (§4 #40): Unknown always hides it.
+    if (battery != BatteryLevel::Unknown) {
+        std::snprintf(line, sizeof(line), "Battery: %s%s", batteryLevelName(battery),
+                      charge == ChargeState::Charging ? " (charging)" : "");
+        d.drawText(layout.margin, bodyTop + 3 * layout.lineGap, line,
+                   maintenanceBatteryColor(battery, charge), layout.bodySize);
+    }
     d.drawText(layout.margin, bodyTop + 4 * layout.lineGap, "power-cycle to resume hunting", kWhite,
                layout.bodySize);
 }
@@ -318,24 +346,76 @@ void runMaintenance(const ProvisioningRecord& creds, IDisplay& panel) {
         return;
     }
 
-    drawMaintenanceScreen(panel, portal.apSsid(), "http://192.168.4.1/", manifest.size());
+    // Battery on the Maintenance panel (slice-0153, ADR-0091): an operator holding a parked unit sees
+    // remaining power. The gauge type is selected at compile time and inlined here, mirroring the hunt
+    // mirror (ADR-0149) and this phase's own manifest placement above: ADR-0082/0149 defer the shared
+    // helper to a third gauge *type*, not a third call *site*, and there are still only two types. Hunt
+    // and Maintenance are mutually-exclusive boot phases, so this gauge is never live with the hunt's. The
+    // I2C PMIC gauge needs Wire, already brought up by boardPowerInit() in setup() before this branch.
+#if defined(SAPPER_BOARD_M5STICK_S3)
+    M5Pm1BatteryGauge batteryGauge;
+    constexpr bool kHasBatteryGauge = true;
+#else
+    Esp32BatteryGauge batteryGauge(kActiveBoard);
+    constexpr bool kHasBatteryGauge = kActiveBoard.batteryAdcPin >= 0;
+#endif
+    // A gauge whose divider is uncalibrated (0) has no meaningful cell voltage, so treat it as no gauge for
+    // display, exactly as the hunt-loop gate does (hunt_loop.cpp): report n/a and skip the periodic read
+    // rather than sample every tick only for batteryLevel() to force Unknown and hide the line (§4 #40).
+    constexpr bool kBatteryDisplayable = kHasBatteryGauge && kActiveBoard.batteryDividerPermille != 0;
+    BatteryLevel battLevel = BatteryLevel::Unknown;
+    ChargeState battCharge = ChargeState::Unknown;
+    // Read through the pure, host-tested BatteryModel (scaling/bucketing/hysteresis, §4 #40): an absent
+    // reading yields Unknown, which hides the line (never a guess). Charging is the raw pass-through datum,
+    // read directly, not routed through the model (ADR-0151).
+    auto readBattery = [&]() {
+        if (!kBatteryDisplayable) return;
+        const BatteryReading reading = batteryGauge.read();
+        battLevel = batteryLevel(reading, kActiveBoard.batteryDividerPermille, battLevel);
+        battCharge = reading.present ? reading.charge : ChargeState::Unknown;
+    };
+    readBattery();
+
+    const char* const url = "http://192.168.4.1/";
+    drawMaintenanceScreen(panel, portal.apSsid(), url, manifest.size(), battLevel, battCharge);
     panel.present();
 
-    char banner[96];
-    std::snprintf(banner, sizeof(banner), "[MAINT] ssid=%s url=http://%s/ recovered=%u",
+    char banner[160];
+    std::snprintf(banner, sizeof(banner),
+                  "[MAINT] ssid=%s url=http://%s/ recovered=%u batt=%s charging=%s",
                   portal.apSsid(), WiFi.softAPIP().toString().c_str(),
-                  static_cast<unsigned>(manifest.size()));
+                  static_cast<unsigned>(manifest.size()),
+                  kBatteryDisplayable ? batteryLevelName(battLevel) : "n/a",
+                  kBatteryDisplayable ? chargeStateName(battCharge) : "n/a");
     Serial.println(banner);
 
     // Serve until an explicit resume (a plain power-cycle re-enters Station via the boot gate: the RTC
     // intent is not set, so the next boot hunts) or the no-activity backstop fires, protecting the
     // endless-hunt identity of a walked-away unit (ADR-0039 decision 7). Both leave by rebooting; the
     // radio comes back up clean for the hunt.
+    // Live-refresh the battery line so a unit picked up after a long park shows current power, not the
+    // entry-time snapshot (slice-0153). 10 s is slow (charge moves over minutes) yet keeps a plug/unplug
+    // visible within a glance; every battery board is sprite-backed so the redraw is flicker-free.
+    constexpr uint32_t kMaintBatteryRefreshMs = 10000;
     uint32_t lastActivity = millis();
+    uint32_t battLastReadMs = millis();
     for (;;) {
         portal.handle();
         g_channel.pump();  // keep `state`/`ping` answered while parked in Maintenance (§4 #3).
         if (portal.consumeActivity()) lastActivity = millis();
+        // Re-read the gauge on the refresh cadence and repaint only on a displayed change, so a steady
+        // level forces no panel push. Backlight-cheap and never pauses the serve or the backstop below.
+        const uint32_t nowBatt = millis();
+        if (kBatteryDisplayable && static_cast<uint32_t>(nowBatt - battLastReadMs) >= kMaintBatteryRefreshMs) {
+            battLastReadMs = nowBatt;
+            const BatteryLevel prevLevel = battLevel;
+            const ChargeState prevCharge = battCharge;
+            readBattery();
+            if (battLevel != prevLevel || battCharge != prevCharge) {
+                drawMaintenanceScreen(panel, portal.apSsid(), url, manifest.size(), battLevel, battCharge);
+                panel.present();
+            }
+        }
         // A control (resume, or a persisted re-provision) asked to reboot into Station. The handler
         // already sent its acknowledgement; reboot here, after handle() flushed it, never inside the
         // handler (ADR-0043 decision 3, §4 #23) — a reboot-scoped intent, not a live engine action.

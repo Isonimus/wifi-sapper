@@ -170,8 +170,9 @@ has recovered, plus two controls (ADR-0043):
 2. Open **`http://192.168.4.1/`** in a browser. The page lists each recovered network and **its password
    in clear**, plus how many handshakes are queued for upload, whether deauth is armed, whether the
    device has ever synced, and (if its storage was ever reformatted after corruption) a warning that
-   persisted data was lost (ADR-0074). A board with a screen also shows the AP name, the URL, and the recovered count
-   on its panel (but not the passwords — the screen is over-the-shoulder visible).
+   persisted data was lost (ADR-0074). A board with a screen also shows the AP name, the URL, the recovered count, and
+   (on a board whose battery can be read) a `Battery: <level>` line coloured by charge state and
+   refreshed while parked, on its panel (but not the passwords — the screen is over-the-shoulder visible).
 3. The dashboard has two controls at the bottom:
    - **Resume & hunt** — reboots the device back into hunting (it also syncs cracked results on its first
      window after every reboot, so there is no separate "sync now" button).
