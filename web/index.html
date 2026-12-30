@@ -545,6 +545,7 @@
                     <option value="t_embed" data-chip="ESP32-S3">LilyGO T-Embed</option>
                     <option value="atom_echo" data-chip="ESP32">M5Stack Atom Echo</option>
                     <option value="cardputer" data-chip="ESP32-S3" selected>M5Stack Cardputer / ADV</option>
+                    <option value="m5stick_s3" data-chip="ESP32-S3">M5Stack StickS3</option>
                     <option value="m5stickc_plus2" data-chip="ESP32">M5StickC Plus2</option>
                 </select>
                 <span class="chip" id="board-chip">ESP32-S3</span>
@@ -610,7 +611,7 @@
             <pre><span class="c"># verify the download first</span>
 sha256sum -c SHA256SUMS.txt
 
-<span class="c"># ESP32-S3 boards (Cardputer, T-Embed)</span>
+<span class="c"># ESP32-S3 boards (Cardputer, StickS3, T-Embed)</span>
 esptool <b>--chip esp32s3</b> --baud 921600 write-flash \
     <b>0x0</b> sapper-cardputer-<span class="c">&lt;ver&gt;</span>-factory.bin
 

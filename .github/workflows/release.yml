@@ -34,6 +34,11 @@ jobs:
             chip: esp32s3
             boot_offset: '0x0'
             flash_size: 8MB
+          - env: m5stick_s3
+            asset: m5stick-s3
+            chip: esp32s3
+            boot_offset: '0x0'
+            flash_size: 8MB
           - env: m5stickc_plus2
             asset: m5stickc-plus2
             chip: esp32

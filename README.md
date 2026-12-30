@@ -266,6 +266,7 @@ and a button as its local surfaces.
 | Board | MCU | PSRAM | Flash | Display | Maintenance entry | PlatformIO env |
 |---|---|---|---|---|---|---|
 | **M5Stack Cardputer ADV** *(reference)* | ESP32-S3 | none | 8 MB | 1.14" 240x135 | press `m` key | `cardputer` |
+| **M5Stack StickS3** | ESP32-S3-PICO-1 | 8 MB quad | 8 MB | 1.14" 240x135 | hold BtnB ~2 s | `m5stick_s3` |
 | **M5StickC Plus2** | ESP32-PICO-V3-02 | 2 MB quad | 8 MB | 1.14" 240x135 | hold BtnB ~2 s | `m5stickc_plus2` |
 | **LilyGo T-embed** | ESP32-S3 | 8 MB octal | 16 MB | 1.9" 320x170 | hold encoder push ~2 s | `t_embed` |
 | **ESP32-3248S035C (CYD)** | ESP32-D0WD-V3 | none | 4 MB | 3.5" 320x480 ST7796 | hold BOOT ~2 s | `cyd_3248s035c` |
