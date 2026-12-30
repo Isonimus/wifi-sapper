@@ -54,4 +54,8 @@ BatteryLevel batteryLevel(const BatteryReading& reading, uint16_t dividerPermill
 /// A short upper-case name for the serial `[BATT]` diagnostic line (the machine-checkable verify half).
 const char* batteryLevelName(BatteryLevel level);
 
+/// The charging status as a short token for the `[BATT]` diagnostic line: "yes" (Charging), "no"
+/// (Discharging), "unknown" (a gauge with no charge sense, e.g. a plain ADC board) (ADR-0151).
+const char* chargeStateName(ChargeState state);
+
 }  // namespace sapper

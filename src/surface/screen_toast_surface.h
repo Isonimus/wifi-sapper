@@ -67,6 +67,7 @@ public:
     /// sample throttle, not every tick; read-only, so logging never re-reads the ADC (one read per sample).
     BatteryLevel batteryLevel() const { return batteryLevel_; }
     uint32_t batteryCellMilliVolts() const { return batteryCellMv_; }
+    ChargeState batteryCharge() const { return batteryCharge_; }  ///< Last sampled charging status (ADR-0151).
 
     /// Seed the clock anchor and render the initial HUD. Call once after the engine is running, before
     /// the first tick().
@@ -120,6 +121,7 @@ private:
     uint16_t batteryDividerPermille_ = 0;          ///< The active board's divider ratio (0 = uncalibrated).
     BatteryLevel batteryLevel_ = BatteryLevel::Unknown;  ///< Last sampled bucket (also the hysteresis anchor).
     uint32_t batteryCellMv_ = 0;                   ///< Last sampled cell millivolts, for the `[BATT]` line.
+    ChargeState batteryCharge_ = ChargeState::Unknown;  ///< Last sampled charging status (ADR-0151); raw, not modelled.
     uint32_t nextBatterySampleMs_ = 0;             ///< When the next gauge sample is due (the throttle).
     bool exhaustedTracking_ = false;               ///< Currently inside a continuous targetsExhausted streak (slice-0145).
     uint32_t exhaustedSinceMs_ = 0;                ///< When the current exhaustion streak began (the debounce anchor).

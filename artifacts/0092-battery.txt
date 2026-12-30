@@ -1,1 +1,1 @@
-[BATT] mv=4172 level=FULL
+[BATT] mv=3528 level=LOW charging=yes

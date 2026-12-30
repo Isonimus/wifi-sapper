@@ -217,6 +217,7 @@ M5Pm1BatteryGauge g_batteryGauge;
 Esp32BatteryGauge g_batteryGauge(kActiveBoard);
 #endif
 BatteryLevel g_lastLoggedBatteryLevel = BatteryLevel::Unknown;
+ChargeState g_lastLoggedCharge = ChargeState::Unknown;  ///< Last logged charging status, so a plug/unplug logs promptly.
 uint32_t g_battLogDueMs = 0;  ///< When the next battery heartbeat log is due (also fires on a bucket change).
 /// Battery diagnostic heartbeat: slow (charge moves over minutes), but frequent enough that an observer
 /// attaching mid-run sees a `[BATT]` line well within a verify window, not only on a bucket change.
@@ -638,15 +639,17 @@ void huntLoopPump() {
     }
     if (g_screen != nullptr && g_screen->batteryGaugePresent()) {
         const BatteryLevel level = g_screen->batteryLevel();
-        // Emit on a bucket change, and on a slow heartbeat: an edge-only line is invisible to anything that
-        // attaches after boot (the verify, or an operator opening the serial monitor) while the charge is
-        // steady, so the heartbeat guarantees the current charge is seen within a bounded window.
-        if (level != g_lastLoggedBatteryLevel || reached(now, g_battLogDueMs)) {
+        const ChargeState charge = g_screen->batteryCharge();
+        // Emit on a bucket OR charging-state change, and on a slow heartbeat: an edge-only line is invisible
+        // to anything that attaches after boot (the verify, or an operator opening the serial monitor) while
+        // the charge is steady, so the heartbeat guarantees the current state is seen within a bounded window.
+        if (level != g_lastLoggedBatteryLevel || charge != g_lastLoggedCharge || reached(now, g_battLogDueMs)) {
             g_lastLoggedBatteryLevel = level;
+            g_lastLoggedCharge = charge;
             g_battLogDueMs = now + kBattLogHeartbeatMs;
-            Serial.printf("[BATT] mv=%lu level=%s\n",
+            Serial.printf("[BATT] mv=%lu level=%s charging=%s\n",
                           static_cast<unsigned long>(g_screen->batteryCellMilliVolts()),
-                          batteryLevelName(level));
+                          batteryLevelName(level), chargeStateName(charge));
         }
     }
     // Deauth heartbeat (ADR-0029): only when armed, so a disarmed shipped binary stays silent on it.

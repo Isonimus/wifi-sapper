@@ -241,7 +241,8 @@ targets" so this is not mistaken for a hang, and reverts as soon as a fresh targ
 **battery icon** sits
 top-right on a board whose battery can be read (the M5StickC Plus2 via its measured ADC divider, and
 the StickS3 which reads the cell voltage from its M5PM1 power chip over I2C; both show a four-segment
-charge level), so a field unit's remaining power is visible at a glance. The layout adapts to the panel size, so a larger panel (e.g. the T-embed's 320x170) uses the
+charge level), so a field unit's remaining power is visible at a glance. On the StickS3 the icon fill
+also turns cyan while the cell is charging (the M5PM1 reports charge state; the ADC boards do not). The layout adapts to the panel size, so a larger panel (e.g. the T-embed's 320x170) uses the
 extra room rather than a fixed corner. It **never** shows a recovered password — the panel is
 over-the-shoulder visible, so read the passwords in
 [Maintenance mode](#maintenance-mode-results-dashboard) instead.

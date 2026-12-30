@@ -122,6 +122,9 @@ void ScreenToastSurface::sampleBattery(uint32_t nowMs) {
     batteryCellMv_ = (reading.present && batteryDividerPermille_ != 0)
                          ? sapper::batteryCellMilliVolts(reading.pinMilliVolts, batteryDividerPermille_)
                          : 0;
+    // Charging is a raw pass-through status, not a modelled level: taken straight from the reading like
+    // `present`, cleared when the reading is absent (ADR-0151, extending ADR-0091's raw-datum discipline).
+    batteryCharge_ = reading.present ? reading.charge : ChargeState::Unknown;
     nextBatterySampleMs_ = nowMs + kBatterySampleIntervalMs;
 }
 
@@ -198,6 +201,7 @@ void ScreenToastSurface::render(uint32_t nowMs) {
     // view's operator==, so the raw millivolts dithering between samples never forces a redraw.
     view.batteryShown = (batterySource_ != nullptr && batteryLevel_ != BatteryLevel::Unknown);
     view.batteryLevel = batteryLevel_;
+    view.charging = view.batteryShown && batteryCharge_ == ChargeState::Charging;  // tint only when the icon shows (ADR-0151).
     if (view != lastShown_) {
         renderer_.render(view);
         lastShown_ = view;

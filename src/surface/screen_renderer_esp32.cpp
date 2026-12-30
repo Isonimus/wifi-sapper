@@ -163,9 +163,12 @@ int32_t batterySegments(BatteryLevel level) {
     return 0;
 }
 
-/// The fill colour: green for a healthy charge, amber for Low (the warning band), red reserved for the
-/// Critical outline (an empty icon drawn in alarm red).
-uint16_t batteryFillColor(BatteryLevel level) { return level == BatteryLevel::Low ? kAmber : kGreen; }
+/// The fill colour: cyan while charging (the tint overrides the level colour, ADR-0151), else green for a
+/// healthy charge, amber for Low (the warning band); red is reserved for the Critical outline.
+uint16_t batteryFillColor(BatteryLevel level, bool charging) {
+    if (charging) return kCyan;
+    return level == BatteryLevel::Low ? kAmber : kGreen;
+}
 
 /// How many of the four signal bars are lit at each coarse bucket (ADR-0116 #5). Unknown lights none,
 /// which drawRssi then renders as a hidden glyph (not four empty bars) so an unknown signal reads as absent.
@@ -407,7 +410,7 @@ void Esp32ScreenRenderer::drawBattery(const ScreenView& view) {
     fillRect(bodyX - nubW, y + (bodyH - nubH) / 2, nubW, nubH, outline);                    // terminal nub, on the left.
 
     const int32_t filled = batterySegments(view.batteryLevel);
-    const uint16_t fill = batteryFillColor(view.batteryLevel);
+    const uint16_t fill = batteryFillColor(view.batteryLevel, view.charging);
     const int32_t segH = bodyH - 2 * border - 2 * innerPad;
     const int32_t segX0 = bodyX + border + innerPad;
     const int32_t segY = y + border + innerPad;

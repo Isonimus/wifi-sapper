@@ -563,6 +563,48 @@ void test_uncalibrated_divider_keeps_the_icon_hidden(void) {
     TEST_ASSERT_EQUAL(BatteryLevel::Unknown, s.batteryLevel());
 }
 
+void test_charging_state_tints_the_icon_and_feeds_the_getter(void) {
+    FakeScreenRenderer r;
+    ScreenToastSurface s(r);
+    FakeBatteryGauge gauge;
+    gauge.reading = pinReading(2000);  // x2 -> 4000 mV -> Full.
+    gauge.reading.charge = ChargeState::Charging;
+    s.setBatterySource(gauge, kDivider);
+    s.begin(0);
+    TEST_ASSERT_TRUE(r.last().batteryShown);
+    TEST_ASSERT_TRUE(r.last().charging);  // charging tints the shown icon.
+    TEST_ASSERT_EQUAL(ChargeState::Charging, s.batteryCharge());
+
+    gauge.reading.charge = ChargeState::Discharging;  // unplugged.
+    s.tick(5000);                                      // throttle elapses -> resample.
+    TEST_ASSERT_FALSE(r.last().charging);
+    TEST_ASSERT_EQUAL(ChargeState::Discharging, s.batteryCharge());
+}
+
+void test_charging_tint_is_hidden_when_the_icon_is_hidden(void) {
+    FakeScreenRenderer r;
+    ScreenToastSurface s(r);
+    FakeBatteryGauge gauge;
+    gauge.reading = pinReading(2000);
+    gauge.reading.charge = ChargeState::Charging;
+    s.setBatterySource(gauge, 0);  // uncalibrated: no icon, so no tint even though the cell is charging.
+    s.begin(0);
+    TEST_ASSERT_FALSE(r.last().batteryShown);
+    TEST_ASSERT_FALSE(r.last().charging);
+}
+
+void test_charging_is_part_of_view_equality(void) {
+    // A charging transition must be a distinct view so the HUD repaints the tint; without the operator==
+    // term the two views compare equal and the change is never drawn (fail-before on this assertion).
+    ScreenView a;
+    ScreenView b;
+    a.charging = true;
+    b.charging = false;
+    TEST_ASSERT_FALSE(a == b);
+    b.charging = true;
+    TEST_ASSERT_TRUE(a == b);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_begin_renders_the_initial_hunting_hud);
@@ -593,5 +635,8 @@ int main(int, char**) {
     RUN_TEST(test_battery_source_shows_the_level_and_feeds_the_getters);
     RUN_TEST(test_battery_is_sampled_on_the_throttle_not_every_tick);
     RUN_TEST(test_uncalibrated_divider_keeps_the_icon_hidden);
+    RUN_TEST(test_charging_state_tints_the_icon_and_feeds_the_getter);
+    RUN_TEST(test_charging_tint_is_hidden_when_the_icon_is_hidden);
+    RUN_TEST(test_charging_is_part_of_view_equality);
     return UNITY_END();
 }

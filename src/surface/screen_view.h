@@ -90,6 +90,7 @@ struct ScreenView {
     // bucket is compared (below), so raw-millivolt dither between samples never forces a re-render.
     bool batteryShown = false;                       ///< A calibrated gauge is wired; draw the icon (else hide).
     BatteryLevel batteryLevel = BatteryLevel::Unknown;  ///< The coarse charge bucket the icon fill reflects.
+    bool charging = false;                           ///< The cell is charging (a charge-sensing gauge only); tints the icon fill (ADR-0151).
 
     /// Field-by-field equality: the surface renders only when the displayed state actually changes, so
     /// the panel sees discrete updates rather than a per-tick redraw (ADR-0025 decision 2).
@@ -108,7 +109,7 @@ struct ScreenView {
                std::strcmp(huntSsid, o.huntSsid) == 0 &&
                std::strcmp(huntBssid, o.huntBssid) == 0 &&
                armedDeauth == o.armedDeauth && armedSolicit == o.armedSolicit &&
-               batteryShown == o.batteryShown && batteryLevel == o.batteryLevel;
+               batteryShown == o.batteryShown && batteryLevel == o.batteryLevel && charging == o.charging;
     }
     bool operator!=(const ScreenView& o) const { return !(*this == o); }
 };

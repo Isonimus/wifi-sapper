@@ -15,12 +15,19 @@
 
 namespace sapper {
 
+/// Whether the cell is charging, as reported by the gauge hardware. A raw status datum like `present`
+/// (the gauge forwards what the hardware says; no policy): a charge-sensing gauge (an I2C PMIC) sets
+/// Charging/Discharging, and a gauge with no charge sense (a plain ADC pin) leaves it Unknown (ADR-0151).
+enum class ChargeState : uint8_t { Unknown, Discharging, Charging };
+
 /// One battery reading from the seam. `present` is false on a board with no gauge (batteryAdcPin < 0),
 /// the analogue of a NullDisplay on a screenless board; `pinMilliVolts` is the Arduino core's calibrated
-/// voltage AT THE PIN (post ADC-calibration, pre divider), meaningful only when present.
+/// voltage AT THE PIN (post ADC-calibration, pre divider), meaningful only when present. `charge` is the
+/// raw charging status (Unknown on a gauge with no charge sense), forwarded like `present` without policy.
 struct BatteryReading {
     bool present = false;
     uint16_t pinMilliVolts = 0;
+    ChargeState charge = ChargeState::Unknown;
 };
 
 /// Abstract battery gauge. read() is called from the app task on a throttle, never a callback context.

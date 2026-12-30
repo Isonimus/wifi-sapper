@@ -74,4 +74,13 @@ const char* batteryLevelName(BatteryLevel level) {
     return "UNKNOWN";
 }
 
+const char* chargeStateName(ChargeState state) {
+    switch (state) {
+        case ChargeState::Charging: return "yes";
+        case ChargeState::Discharging: return "no";
+        case ChargeState::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
 }  // namespace sapper
